@@ -274,7 +274,7 @@ namespace BrainCloud
             if (in_roomReady == null) return ROOM_READY_NOT_AN_OBJECT;
 
             string operation = valueOf(in_roomReady, "operation") as string;
-            if (operation != null && operation != "ROOM_READY") return ROOM_READY_WRONG_EVENT + operation;
+            if (operation != null && operation != ServiceOperation.RoomReady.Value) return ROOM_READY_WRONG_EVENT + operation;
             Dictionary<string, object> data = valueOf(in_roomReady, "data") as Dictionary<string, object> ?? in_roomReady;
 
             var connectData = valueOf(data, "connectData") as Dictionary<string, object>;
@@ -408,6 +408,16 @@ namespace BrainCloud
         {
             return m_clientRef.DirectConnector.IncludeLocalAddresses;
         }
+
+        /// <summary>
+        /// Direct connect: retries peers lost to silence with this match's keys and addresses, no new attempt.
+        /// Peers that left aren't retried. False outside a running direct match.
+        /// </summary>
+        public bool ResumeDirect()
+        {
+            return m_commsLayer.ResumeDirect();
+        }
+
         
         /// <summary>
         /// Terminate the match instance by the owner.
@@ -482,6 +492,24 @@ namespace BrainCloud
         /// {
         ///   op: "MIGRATE_OWNER",
         ///   profileId: "..."
+        /// }
+        ///
+        /// # DIRECT_STATUS
+        /// Direct connect progress, only with EnableDirectConnect on. Sent on register, on change, and
+        /// each second while timers move. No addresses.
+        /// stage: None, Gathering, Punching, Reached (waiting for ROOM_READY), Failed (relay used), Connected.
+        /// peers[].state: punching, reached; then waiting, connected, quiet (2s+ silent), left, lost.
+        /// {
+        ///   op: "DIRECT_STATUS",
+        ///   enabled: true,
+        ///   networkTest: "Accepted",
+        ///   natMapping: "eim",
+        ///   udp: true,
+        ///   stage: "Punching",
+        ///   lobbyId: "...",
+        ///   msLeft: #,
+        ///   lastEvent: "reached net id 1, round trip 12 ms",
+        ///   peers: [ { profileId: "...", netId: #, state: "reached", rttMs: #, silentMs: # } ]
         /// }
         /// </summary>
         public void RegisterSystemCallback(RelaySystemCallback in_callback)
@@ -589,5 +617,71 @@ namespace BrainCloud
         /// </summary>
         private BrainCloudClient m_clientRef;
         #endregion
+    }
+
+    /// <summary>
+    /// Snapshot sent as DIRECT_STATUS.
+    /// </summary>
+    internal sealed class DirectConnectStatus
+    {
+        /// Attempt stages, then STAGE_CONNECTED once taken over.
+        public const string STAGE_NONE = "None";
+        public const string STAGE_GATHERING = "Gathering";
+        public const string STAGE_PUNCHING = "Punching";
+        public const string STAGE_REACHED = "Reached";
+        public const string STAGE_FAILED = "Failed";
+        public const string STAGE_CONNECTED = "Connected";
+
+        public bool Enabled;
+        /// None, Testing, Sent, Accepted or Failed.
+        public string NetworkTest = "None";
+        /// e.g. "eim"; null before a test.
+        public string NatMapping;
+        public bool UdpWorks;
+        /// A STAGE_ constant.
+        public string Stage = STAGE_NONE;
+        public string LobbyId;
+        /// -1 outside gathering/punching.
+        public int MsLeft = -1;
+        /// Latest step in words; never addresses.
+        public string LastEvent;
+        /// Other players, by net id.
+        public List<DirectPeerStatus> Peers = new List<DirectPeerStatus>();
+    }
+
+    /// <summary>
+    /// One other player.
+    /// </summary>
+    internal sealed class DirectPeerStatus
+    {
+        /// Attempt states.
+        public const string PUNCHING = "punching";
+        public const string REACHED = "reached";
+        /// Connection states.
+        public const string WAITING = "waiting";
+        public const string CONNECTED = "connected";
+        public const string QUIET = "quiet";
+        public const string LEFT = "left";
+        public const string LOST = "lost";
+
+        /// Silence before QUIET; LOST at 10s.
+        public const int QUIET_AFTER_MS = 2000;
+
+        public DirectPeerStatus(string in_cxId, int in_netId, string in_state, int in_roundTripMs, int in_silentMs)
+        {
+            CxId = in_cxId;
+            NetId = in_netId;
+            State = in_state;
+            RoundTripMs = in_roundTripMs;
+            SilentMs = in_silentMs;
+        }
+
+        public string CxId { get; private set; }
+        public int NetId { get; private set; }
+        public string State { get; private set; }
+        /// -1 until measured.
+        public int RoundTripMs { get; private set; }
+        /// -1 unless connected.
+        public int SilentMs { get; private set; }
     }
 }

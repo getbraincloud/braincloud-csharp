@@ -97,6 +97,9 @@ namespace BrainCloud.Internal
         /// From the direct ROOM_READY: how often the owner keeps the lobby alive, or 0 for a lobby that does not outlive its match.
         public int KeepAliveRateSecs { get; private set; }
 
+        /// Resuming a left match: senders restart in a new epoch so peers take it back.
+        internal bool Resumed { get; set; }
+
         /// <summary>
         /// brainCloud's lobby owner, tracked from lobby events. It changes only when the owner leaves the
         /// lobby, so it can differ from the players' owner (who changes on leaving the match). It keeps
@@ -285,7 +288,23 @@ namespace BrainCloud.Internal
 
         private void log(string in_message)
         {
+            LastNote = in_message;
             if (loggingEnabled) m_clientRef.Log("Direct connect: " + in_message);
+        }
+
+        /// Last log line, even with logging off. Never has addresses.
+        internal string LastNote { get; private set; }
+
+        internal string LobbyId { get { return m_lobbyId; } }
+
+        /// -1 outside gathering/punching.
+        internal int MsLeft
+        {
+            get
+            {
+                if (m_state != AttemptState.Gathering && m_state != AttemptState.Punching) return -1;
+                return Math.Max(0, m_deadlineMs - nowMs);
+            }
         }
 
         private static int nowMs { get { return Environment.TickCount; } }
@@ -294,25 +313,31 @@ namespace BrainCloud.Internal
         /// Takes an RTT event before the game's callbacks; true means it is the library's alone. A
         /// DIRECT_CONNECT passed on loses its pair keys. Names arrive lowercased (ToLowerInvariant).
         /// </summary>
+        // Any DIRECT_CONNECT* event, any case
+        internal static bool isDirectConnectEvent(string in_operation)
+        {
+            return in_operation != null && in_operation.StartsWith(ServiceOperation.DirectConnect.Value, StringComparison.OrdinalIgnoreCase);
+        }
+
         internal bool FilterEvent(string in_service, string in_operation, ref string io_json)
         {
             if (!string.Equals(in_service, "lobby", StringComparison.Ordinal) || in_operation == null) return false;
-            if (string.Equals(in_operation, "room_ready", StringComparison.Ordinal))
+            if (string.Equals(in_operation, ServiceOperation.RoomReady.Value, StringComparison.OrdinalIgnoreCase))
             {
                 // Noted, and passed on: the game connects from it
                 if (!StandAside) OnRoomReady(DataOf(io_json));
                 return false;
             }
-            if (!StandAside && (m_handedOverOwner != null || m_state == AttemptState.Connected) && !in_operation.StartsWith("direct_connect", StringComparison.Ordinal))
+            if (!StandAside && (m_handedOverOwner != null || m_state == AttemptState.Connected) && !isDirectConnectEvent(in_operation))
             {
                 // brainCloud's lobby owner, for the connection taken over or about to be
                 noteLobbyOwner(DataOf(io_json));
                 return false;
             }
-            if (!in_operation.StartsWith("direct_connect", StringComparison.Ordinal)) return false;
+            if (!isDirectConnectEvent(in_operation)) return false;
             if (OnLobbyEvent(in_operation.ToUpperInvariant(), DataOf(io_json))) return true;
             // The game sees DIRECT_CONNECT without pair keys, unless a tool is playing the attempt
-            if (string.Equals(in_operation, "direct_connect", StringComparison.Ordinal) && !StandAside)
+            if (string.Equals(in_operation, ServiceOperation.DirectConnect.Value, StringComparison.OrdinalIgnoreCase) && !StandAside)
             {
                 io_json = WithoutPairKeys(io_json);
             }
@@ -326,26 +351,28 @@ namespace BrainCloud.Internal
         public bool OnLobbyEvent(string in_operation, Dictionary<string, object> in_data)
         {
             if (in_data == null || StandAside) return false;
-            switch (in_operation)
+            if (in_operation == ServiceOperation.DirectConnect.Value)
             {
-                case "DIRECT_CONNECT":
-                    onDirectConnect(in_data);
-                    return false;
-                case "DIRECT_CONNECT_CANDIDATES":
-                    onCandidates(in_data);
-                    return true;
-                case "DIRECT_CONNECT_FAILED":
-                    if (string.Equals(str(in_data, "lobbyId"), m_lobbyId) && m_state != AttemptState.None)
-                    {
-                        log("brainCloud gave the attempt up (" + str(in_data, "reason") + "); the lobby will use its server");
-                        // Nothing more to report or to punch for
-                        m_reported = true;
-                        fail();
-                    }
-                    return false;
-                default:
-                    return false;
+                onDirectConnect(in_data);
+                return false;
             }
+            if (in_operation == ServiceOperation.DirectConnectCandidates.Value)
+            {
+                onCandidates(in_data);
+                return true;
+            }
+            if (in_operation == ServiceOperation.DirectConnectFailed.Value)
+            {
+                if (string.Equals(str(in_data, "lobbyId"), m_lobbyId) && m_state != AttemptState.None)
+                {
+                    log("brainCloud gave the attempt up (" + str(in_data, "reason") + "); the lobby will use its server");
+                    // Nothing more to report or to punch for
+                    m_reported = true;
+                    fail();
+                }
+                return false;
+            }
+            return false;
         }
 
         /// The RTT connection was lost: an attempt in progress cannot report, so it ends.

@@ -88,6 +88,10 @@ namespace BrainCloud.Internal
             public ulong AddressSequence;
             public bool Connected;
             public bool Lost;
+            // Sent DISCONNECT rather than going quiet
+            public bool LeftGracefully;
+            // Only a later epoch (a resume) brings it back
+            public uint EpochAtLoss;
             // Left at the same time as this player
             public bool LeftWithThisPlayer;
             public long LastHeardMs;
@@ -131,6 +135,10 @@ namespace BrainCloud.Internal
         private bool m_started;
         private bool m_closing;
         private bool m_closed;
+        // Close keeps the socket and keys for a resume
+        private bool m_keepForResume;
+        // Resumed: anything buffered while away is stale
+        private readonly bool m_resumed;
         private bool m_stoppedSent;
         // The owner is one this player elected, not the one DIRECT_CONNECT named
         private bool m_ownerElected;
@@ -188,7 +196,12 @@ namespace BrainCloud.Internal
                 peer.Resend = packet => sendTo(peer, packet);
                 m_peers.Add(peer);
                 m_peersByNetId[peer.NetId] = peer;
+                // New epoch, so peers take this player back
+                if (in_connection.Resumed) m_session.RestartSender(peer.NetId);
             }
+            // The owner may have changed while away
+            if (in_connection.Resumed) m_ownerElected = true;
+            m_resumed = in_connection.Resumed;
             PingIntervalMs = 1000;
         }
 
@@ -229,7 +242,28 @@ namespace BrainCloud.Internal
 
         private void log(string in_message)
         {
+            LastNote = in_message;
             if (loggingEnabled) m_clientRef.Log("Direct mesh: " + in_message);
+        }
+
+        /// Last log line, even with logging off. Never has addresses.
+        internal string LastNote { get; private set; }
+
+        /// Per-peer state for DIRECT_STATUS.
+        internal List<DirectPeerStatus> PeerStatuses(long in_nowMs)
+        {
+            var result = new List<DirectPeerStatus>();
+            foreach (MeshPeer peer in m_peers)
+            {
+                string state;
+                if (peer.Lost) state = peer.LeftGracefully ? DirectPeerStatus.LEFT : DirectPeerStatus.LOST;
+                else if (!peer.Connected) state = DirectPeerStatus.WAITING;
+                else if (in_nowMs - peer.LastHeardMs > DirectPeerStatus.QUIET_AFTER_MS) state = DirectPeerStatus.QUIET;
+                else state = DirectPeerStatus.CONNECTED;
+                result.Add(new DirectPeerStatus(peer.CxId, peer.NetId, state, peer.RoundTripMs,
+                    peer.Connected && !peer.Lost ? (int)(in_nowMs - peer.LastHeardMs) : -1));
+            }
+            return result;
         }
 
         /// <summary>
@@ -240,17 +274,19 @@ namespace BrainCloud.Internal
             if (m_started) return;
             m_started = true;
             m_startMs = in_nowMs;
+            // A stale backlog would replay old moves and push the fresh channels ahead
+            if (m_resumed) discardBuffered();
             m_lastPingMs = in_nowMs;
             log("lobby " + m_lobbyId + ": net id " + m_myNetId + ", " + m_peers.Count + " peer(s)");
 
             var connect = new Dictionary<string, object>();
-            connect["op"] = "CONNECT";
-            connect["cxId"] = m_myCxId;
-            connect["ownerCxId"] = m_ownerCxId;
-            connect["netId"] = m_myNetId;
-            if (m_version != null) connect["version"] = m_version;
-            addProfileId(connect, "profileId", m_myCxId);
-            addProfileId(connect, "ownerId", m_ownerCxId);
+            connect[OperationParam.RelaySystemOp.Value] = ServiceOperation.RelayConnect.Value;
+            connect[OperationParam.RelaySystemCxId.Value] = m_myCxId;
+            connect[OperationParam.RelaySystemOwnerCxId.Value] = m_ownerCxId;
+            connect[OperationParam.RelaySystemNetId.Value] = m_myNetId;
+            if (m_version != null) connect[OperationParam.RelaySystemVersion.Value] = m_version;
+            addProfileId(connect, OperationParam.RelaySystemProfileId.Value, m_myCxId);
+            addProfileId(connect, OperationParam.RelaySystemOwnerId.Value, m_ownerCxId);
             m_listener.OnMeshSystem(JsonWriter.Serialize(connect));
 
             ping(in_nowMs);
@@ -325,7 +361,8 @@ namespace BrainCloud.Internal
             {
                 return END_MATCH_TOO_BIG + json.Length + " bytes, at most " + (MAX_PACKET_LENGTH - 3);
             }
-            sendControl(END_MATCH, json, in_nowMs);
+            // Unconnected peers too, as the relay ends it for everyone
+            sendControl(END_MATCH, json, in_nowMs, true);
             m_endMatchSent = true;
             // Not if this player may be the one cut off: brainCloud would start the next round while others play on
             if (m_ownershipConfirmed && (!everyPeerLost() || m_lastLossGraceful)) roomStopped();
@@ -377,7 +414,8 @@ namespace BrainCloud.Internal
             }
         }
 
-        private void sendControl(byte in_type, byte[] in_body, long in_nowMs)
+        /// in_toUnconnected: include peers not heard from since handover.
+        private void sendControl(byte in_type, byte[] in_body, long in_nowMs, bool in_toUnconnected = false)
         {
             ushort id = ++m_nextControlId;
             var control = new Control { FirstSentMs = in_nowMs, LastSentMs = in_nowMs };
@@ -388,7 +426,7 @@ namespace BrainCloud.Internal
             Buffer.BlockCopy(in_body, 0, control.Packet, 3, in_body.Length);
             foreach (MeshPeer peer in m_peers)
             {
-                if (!peer.Connected || peer.Lost) continue;
+                if (peer.Lost || (!peer.Connected && !in_toUnconnected)) continue;
                 control.Awaiting.Add(peer);
                 sendTo(peer, control.Packet);
             }
@@ -519,10 +557,39 @@ namespace BrainCloud.Internal
         }
 
         /// <summary>
+        /// Retries peers lost to silence (not ones that left) in a new epoch, so they take this player back.
+        /// False if there's none or the match has ended.
+        /// </summary>
+        public bool Resume(long in_nowMs)
+        {
+            if (!m_started || m_closing || m_endMatchSent || m_matchEnded) return false;
+            bool any = false;
+            foreach (MeshPeer peer in m_peers)
+            {
+                // A quiet peer may already have dropped this player: drop it too, then retry
+                if (!peer.Lost && peer.Connected && in_nowMs - peer.LastHeardMs > DirectPeerStatus.QUIET_AFTER_MS)
+                {
+                    lose(peer, "resuming after " + (in_nowMs - peer.LastHeardMs) + " ms of silence", false, in_nowMs);
+                }
+                if (!peer.Lost || peer.LeftGracefully || peer.Address == null) continue;
+                m_session.RestartSender(peer.NetId);
+                resume(peer);
+                any = true;
+            }
+            if (!any) return false;
+            // Fresh connect window; re-agree the owner as peers return
+            m_startMs = in_nowMs;
+            m_ownerElected = true;
+            ping(in_nowMs);
+            return true;
+        }
+
+        /// <summary>
         /// Returns true if UpdateClosing must still run to finish delivering END_MATCH; otherwise the socket is closed.
         /// </summary>
-        public bool Close(long in_nowMs)
+        public bool Close(long in_nowMs, bool in_keepForResume = false)
         {
+            m_keepForResume = in_keepForResume;
             if (m_closed) return false;
             // The last player leaving reports the room stopped, as the relay does, but only if the last
             // peer said it was leaving: if it went quiet, this player may be the one cut off, and
@@ -567,14 +634,37 @@ namespace BrainCloud.Internal
         public void CloseNow()
         {
             m_closing = true;
+            m_keepForResume = false;
             closeSocket();
         }
+
+        /// <summary>
+        /// Left mid-match with Close(keepForResume): socket, keys and peers for a resumed mesh.
+        /// The taker closes the socket and clears the session.
+        /// </summary>
+        public DirectConnection ResumeTicket { get; private set; }
 
         private void closeSocket()
         {
             if (m_closed) return;
             m_closed = true;
             m_controls.Clear();
+            if (m_keepForResume && m_started && !m_matchEnded && !m_endMatchSent)
+            {
+                var peers = new List<DirectPeer>();
+                foreach (MeshPeer peer in m_peers)
+                {
+                    var copy = new DirectPeer(peer.CxId, peer.NetId);
+                    copy.Address = peer.Address;
+                    copy.AddressFromDatagram = peer.AddressFromDatagram;
+                    copy.AddressEpochCount = peer.AddressEpochCount;
+                    copy.AddressSequence = peer.AddressSequence;
+                    peers.Add(copy);
+                }
+                ResumeTicket = new DirectConnection(m_lobbyId, m_socket, m_session, m_ownerCxId, peers, m_keepAliveMs / 1000) { Resumed = true };
+                log("kept for resuming the match");
+                return;
+            }
             m_session.Clear();
             try
             {
@@ -589,6 +679,23 @@ namespace BrainCloud.Internal
         #endregion
 
         #region receiving
+
+        private void discardBuffered()
+        {
+            int discarded = 0;
+            try
+            {
+                EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                while (m_socket.Available > 0)
+                {
+                    m_socket.ReceiveFrom(m_buffer, ref from);
+                    ++discarded;
+                }
+            }
+            catch (SocketException) { }
+            catch (ObjectDisposedException) { }
+            if (discarded > 0) log("discarded " + discarded + " datagram(s) buffered while away");
+        }
 
         private void receive(long in_nowMs)
         {
@@ -624,13 +731,25 @@ namespace BrainCloud.Internal
             if (!DirectPacket.TryReadHeader(in_datagram, in_length, out sender, out receiver, out epoch, out sequence)) return;
             if (receiver != m_myNetId) return;
             MeshPeer peer;
-            if (!m_peersByNetId.TryGetValue(sender, out peer) || peer.Lost) return;
+            if (!m_peersByNetId.TryGetValue(sender, out peer)) return;
+            uint epochCount = DirectPacket.EpochCount(epoch);
+            // Lost peers come back only from a later epoch, not a delayed datagram
+            if (peer.Lost && (m_closing || m_matchEnded || epochCount <= peer.EpochAtLoss)) return;
             byte[] packet = m_session.ReceiverFor(sender).Open(in_datagram, in_length);
             if (packet == null || packet.Length == 0) return;
 
             // Only a packet of a known type and the right length changes anything
             byte type = packet[0];
             if (!wellFormed(type, packet.Length)) return;
+
+            // Later epoch from a connected peer: it resumed before it was lost here
+            bool restarted = !peer.Lost && peer.Connected && !m_closing && !m_matchEnded &&
+                peer.AddressFromDatagram && epochCount > peer.AddressEpochCount;
+            if (peer.Lost || restarted)
+            {
+                if (type == DISCONNECT) return;
+                resume(peer);
+            }
 
             // Authentic and not a repeat: send to this address from now on, unless a later datagram came from elsewhere
             moveAddress(peer, in_from, epoch, sequence);
@@ -767,18 +886,31 @@ namespace BrainCloud.Internal
             return m_peersByNetId.TryGetValue(in_netId, out peer) ? peer.Address : null;
         }
 
+        // Fresh channel and control ids; connect() raises CONNECT again
+        private void resume(MeshPeer in_peer)
+        {
+            log("net id " + in_peer.NetId + " resumed");
+            in_peer.Lost = false;
+            in_peer.Connected = false;
+            in_peer.LeftGracefully = false;
+            in_peer.LeftWithThisPlayer = false;
+            in_peer.RoundTripMs = -1;
+            in_peer.ControlsSeen.Clear();
+            in_peer.Channel.Reset();
+        }
+
         private void connect(MeshPeer in_peer, long in_nowMs)
         {
             in_peer.Connected = true;
             in_peer.LastHeardMs = in_nowMs;
             log("net id " + in_peer.NetId + " connected");
             var connect = new Dictionary<string, object>();
-            connect["op"] = "CONNECT";
-            connect["cxId"] = in_peer.CxId;
-            connect["ownerCxId"] = m_ownerCxId;
-            connect["netId"] = in_peer.NetId;
-            addProfileId(connect, "profileId", in_peer.CxId);
-            addProfileId(connect, "ownerId", m_ownerCxId);
+            connect[OperationParam.RelaySystemOp.Value] = ServiceOperation.RelayConnect.Value;
+            connect[OperationParam.RelaySystemCxId.Value] = in_peer.CxId;
+            connect[OperationParam.RelaySystemOwnerCxId.Value] = m_ownerCxId;
+            connect[OperationParam.RelaySystemNetId.Value] = in_peer.NetId;
+            addProfileId(connect, OperationParam.RelaySystemProfileId.Value, in_peer.CxId);
+            addProfileId(connect, OperationParam.RelaySystemOwnerId.Value, m_ownerCxId);
             m_listener.OnMeshSystem(JsonWriter.Serialize(connect));
 
             // The elected owner is the lowest connected net id. A slow peer with a lower one is elected
@@ -859,8 +991,8 @@ namespace BrainCloud.Internal
             // owner a member (its RTT connection dropped)
             if (in_fromPeer && isLobbyOwner) roomStopped();
             var endMatch = new Dictionary<string, object>();
-            endMatch["op"] = "END_MATCH";
-            endMatch["data"] = in_payload;
+            endMatch[OperationParam.RelaySystemOp.Value] = ServiceOperation.RelayEndMatch.Value;
+            endMatch[OperationParam.RelaySystemData.Value] = in_payload;
             // Keep acknowledging repeats for a while, in case an acknowledgement was lost
             m_lingerUntilMs = in_nowMs + END_MATCH_LINGER_MS;
             m_listener.OnMeshSystem(JsonWriter.Serialize(endMatch));
@@ -924,6 +1056,8 @@ namespace BrainCloud.Internal
         {
             // No events: the game has disconnected
             in_peer.Lost = true;
+            in_peer.LeftGracefully = true;
+            in_peer.EpochAtLoss = in_peer.AddressEpochCount;
             in_peer.LeftWithThisPlayer = true;
             m_lastLossGraceful = true;
             if (!everyPeerLost()) return;
@@ -936,6 +1070,8 @@ namespace BrainCloud.Internal
         {
             if (in_peer.Lost) return;
             in_peer.Lost = true;
+            in_peer.LeftGracefully = in_graceful;
+            in_peer.EpochAtLoss = in_peer.AddressEpochCount;
             if (in_graceful && m_leaving) in_peer.LeftWithThisPlayer = true;
             m_lastLossGraceful = in_graceful;
             log("lost net id " + in_peer.NetId + ": " + in_reason);
@@ -943,9 +1079,9 @@ namespace BrainCloud.Internal
             if (in_peer.Connected)
             {
                 var disconnect = new Dictionary<string, object>();
-                disconnect["op"] = "DISCONNECT";
-                disconnect["cxId"] = in_peer.CxId;
-                addProfileId(disconnect, "profileId", in_peer.CxId);
+                disconnect[OperationParam.RelaySystemOp.Value] = ServiceOperation.RelayDisconnect.Value;
+                disconnect[OperationParam.RelaySystemCxId.Value] = in_peer.CxId;
+                addProfileId(disconnect, OperationParam.RelaySystemProfileId.Value, in_peer.CxId);
                 m_listener.OnMeshSystem(JsonWriter.Serialize(disconnect));
             }
             if (string.Equals(in_peer.CxId, m_ownerCxId, StringComparison.Ordinal))
@@ -1042,9 +1178,9 @@ namespace BrainCloud.Internal
             m_ownerCxId = in_cxId;
             log("the owner is now " + in_cxId);
             var migrate = new Dictionary<string, object>();
-            migrate["op"] = "MIGRATE_OWNER";
-            migrate["cxId"] = in_cxId;
-            addProfileId(migrate, "profileId", in_cxId);
+            migrate[OperationParam.RelaySystemOp.Value] = ServiceOperation.RelayMigrateOwner.Value;
+            migrate[OperationParam.RelaySystemCxId.Value] = in_cxId;
+            addProfileId(migrate, OperationParam.RelaySystemProfileId.Value, in_cxId);
             m_listener.OnMeshSystem(JsonWriter.Serialize(migrate));
         }
 
