@@ -54,6 +54,10 @@ namespace BrainCloud.Internal
         /// A peer not connected this long after Start is dropped. Matches the attempt's takeover
         /// window, so a peer that can still connect never is.
         public const int CONNECT_TIMEOUT_MS = DirectConnector.CONNECTED_IDLE_MS;
+        /// How long a lost peer can resume; its path is kept open meanwhile.
+        public const int RESUME_WINDOW_MS = 60000;
+        // Too short to be a packet, so peers drop it unread
+        private static readonly byte[] KEEP_MAPPING = { 0 };
         /// Resend interval for unacknowledged END_MATCH and OWNER.
         public const int CONTROL_RESEND_MS = 200;
         /// Stop resending END_MATCH and OWNER after this long.
@@ -92,6 +96,7 @@ namespace BrainCloud.Internal
             public bool LeftGracefully;
             // Only a later epoch (a resume) brings it back
             public uint EpochAtLoss;
+            public long LostAtMs;
             // Left at the same time as this player
             public bool LeftWithThisPlayer;
             public long LastHeardMs;
@@ -140,6 +145,7 @@ namespace BrainCloud.Internal
         // Resumed: anything buffered while away is stale
         private readonly bool m_resumed;
         private bool m_stoppedSent;
+        private long m_lastKeepMappingMs;
         // The owner is one this player elected, not the one DIRECT_CONNECT named
         private bool m_ownerElected;
         // Once set, only traffic that completes END_MATCH is sent or accepted
@@ -230,6 +236,9 @@ namespace BrainCloud.Internal
 
         /// Test hook: drops a datagram to a net id when it returns true.
         internal Func<int, byte[], bool> DropForTests { get; set; }
+
+        /// Test hook: keep-mapping interval in place of KEEP_MAPPING_MS.
+        internal int KeepMappingMsForTests { get; set; }
 
         private bool isOwner { get { return string.Equals(m_ownerCxId, m_myCxId, StringComparison.Ordinal); } }
 
@@ -538,12 +547,39 @@ namespace BrainCloud.Internal
                 ping(in_nowMs);
             }
             processControls(in_nowMs);
+            keepLostMappings(in_nowMs);
             // brainCloud's lobby owner sends them too, as brainCloud takes keep-alives from any member.
             // None after leaving or stopping the match: they would be refused, and billed.
             if (m_keepAliveMs > 0 && (isOwner || isLobbyOwner) && !m_matchEnded && !m_keepAliveRefused && !m_leaving && !m_stoppedSent &&
                 in_nowMs - m_lastKeepAliveMs >= m_keepAliveMs)
             {
                 keepAlive(in_nowMs);
+            }
+        }
+
+        // Routers can drop an idle UDP mapping in ~30s, so keep the path to lost peers open while they can resume
+        private void keepLostMappings(long in_nowMs)
+        {
+            if (m_matchEnded || in_nowMs - m_lastKeepMappingMs < (KeepMappingMsForTests > 0 ? KeepMappingMsForTests : DirectConnector.KEEP_MAPPING_MS)) return;
+            m_lastKeepMappingMs = in_nowMs;
+            foreach (MeshPeer peer in m_peers)
+            {
+                if (peer.Lost && peer.Connected && in_nowMs - peer.LostAtMs < RESUME_WINDOW_MS) SendKeepMapping(m_socket, peer.Address);
+            }
+        }
+
+        internal static void SendKeepMapping(Socket in_socket, IPEndPoint in_to)
+        {
+            if (in_to == null) return;
+            try
+            {
+                in_socket.SendTo(KEEP_MAPPING, in_to);
+            }
+            catch (SocketException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
             }
         }
 
@@ -649,7 +685,8 @@ namespace BrainCloud.Internal
             if (m_closed) return;
             m_closed = true;
             m_controls.Clear();
-            if (m_keepForResume && m_started && !m_matchEnded && !m_endMatchSent)
+            // Not once ROOM_STOPPED is sent: the server has ended the match
+            if (m_keepForResume && m_started && !m_matchEnded && !m_endMatchSent && !m_stoppedSent)
             {
                 var peers = new List<DirectPeer>();
                 foreach (MeshPeer peer in m_peers)
@@ -1072,6 +1109,7 @@ namespace BrainCloud.Internal
             in_peer.Lost = true;
             in_peer.LeftGracefully = in_graceful;
             in_peer.EpochAtLoss = in_peer.AddressEpochCount;
+            in_peer.LostAtMs = in_nowMs;
             if (in_graceful && m_leaving) in_peer.LeftWithThisPlayer = true;
             m_lastLossGraceful = in_graceful;
             log("lost net id " + in_peer.NetId + ": " + in_reason);

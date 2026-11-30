@@ -236,7 +236,23 @@ namespace BrainCloud.Internal
         }
 
         /// How long a left direct match stays resumable.
-        internal const int DIRECT_RESUME_WINDOW_MS = 60000;
+        internal const int DIRECT_RESUME_WINDOW_MS = DirectMeshTransport.RESUME_WINDOW_MS;
+
+        /// Test hooks: resume window and keep-mapping interval in place of the defaults.
+        internal int ResumeWindowMsForTests { get; set; }
+        internal int KeepMappingMsForTests { get; set; }
+        internal int KeepMappingsSentForTests { get; private set; }
+
+        /// DIRECT_STATUS to the system callback; off by default.
+        internal bool DirectStatusEnabled
+        {
+            get { return m_directStatusEnabled; }
+            set
+            {
+                m_directStatusEnabled = value;
+                m_lastDirectStatusKey = null;
+            }
+        }
 
         /// Lobby of a resumable left match, or null.
         internal string ResumableDirectLobbyId { get { return m_resumeTicket != null ? m_resumeTicket.LobbyId : null; } }
@@ -247,6 +263,7 @@ namespace BrainCloud.Internal
             discardResumeTicket();
             m_resumeTicket = in_mesh.ResumeTicket;
             m_resumeTicketAtMs = m_clientRef.NowMs;
+            m_resumeKeepMappingMs = m_resumeTicketAtMs;
         }
 
         // Drops a kept match: socket and keys
@@ -256,6 +273,19 @@ namespace BrainCloud.Internal
             try { m_resumeTicket.Socket.Close(); } catch (Exception) { }
             m_resumeTicket.Session.Clear();
             m_resumeTicket = null;
+        }
+
+        // Keeps the kept socket's router mapping open while resumable
+        private void keepResumeMappings()
+        {
+            long now = m_clientRef.NowMs;
+            if (now - m_resumeKeepMappingMs < (KeepMappingMsForTests > 0 ? KeepMappingMsForTests : DirectConnector.KEEP_MAPPING_MS)) return;
+            m_resumeKeepMappingMs = now;
+            foreach (DirectPeer peer in m_resumeTicket.Peers)
+            {
+                DirectMeshTransport.SendKeepMapping(m_resumeTicket.Socket, peer.Address);
+                ++KeepMappingsSentForTests;
+            }
         }
 
         /// Snapshot for DIRECT_STATUS.
@@ -301,7 +331,7 @@ namespace BrainCloud.Internal
         private void updateDirectConnectStatus()
         {
             // Opted-in games only
-            if (m_registeredSystemCallback == null || !m_clientRef.DirectConnectProbe.Enabled) return;
+            if (m_registeredSystemCallback == null || !m_directStatusEnabled) return;
             long now = m_clientRef.NowMs;
             if (m_lastDirectStatusKey != null && now - m_lastDirectStatusCheckMs < DIRECT_STATUS_CHECK_MS) return;
             m_lastDirectStatusCheckMs = now;
@@ -508,10 +538,11 @@ namespace BrainCloud.Internal
                 keepResumeTicket(m_closingMesh);
                 m_closingMesh = null;
             }
-            if (m_resumeTicket != null && m_clientRef.NowMs - m_resumeTicketAtMs > DIRECT_RESUME_WINDOW_MS)
+            if (m_resumeTicket != null && m_clientRef.NowMs - m_resumeTicketAtMs > (ResumeWindowMsForTests > 0 ? ResumeWindowMsForTests : DIRECT_RESUME_WINDOW_MS))
             {
                 discardResumeTicket();
             }
+            if (m_resumeTicket != null) keepResumeMappings();
 
             // The mesh polls its socket and runs its own peers, pings and resends
             if (m_mesh != null)
@@ -1378,6 +1409,8 @@ namespace BrainCloud.Internal
         // Left direct match, kept DIRECT_RESUME_WINDOW_MS
         private DirectConnection m_resumeTicket = null;
         private long m_resumeTicketAtMs = 0;
+        private long m_resumeKeepMappingMs = 0;
+        private bool m_directStatusEnabled = false;
         private long m_lastDirectStatusCheckMs = 0;
         private long m_lastDirectStatusFireMs = 0;
         // Change check interval, and refresh while timers move

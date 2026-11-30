@@ -410,8 +410,27 @@ namespace BrainCloud
         }
 
         /// <summary>
+        /// Sends DIRECT_STATUS to the system callback: direct connect progress, for a loading screen or HUD.
+        /// Off by default; ROOM_PROGRESS gives the coarse version without it.
+        /// </summary>
+        public void EnableDirectStatus(bool in_enable)
+        {
+            m_commsLayer.DirectStatusEnabled = in_enable;
+        }
+
+        /// <summary>
+        /// Returns true if DIRECT_STATUS is sent to the system callback
+        /// </summary>
+        public bool IsDirectStatusEnabled()
+        {
+            return m_commsLayer.DirectStatusEnabled;
+        }
+
+        /// <summary>
         /// Direct connect: retries peers lost to silence with this match's keys and addresses, no new attempt.
         /// Peers that left aren't retried. False outside a running direct match.
+        /// A player that left mid-match can instead Connect DIRECT to the same lobby within 60 seconds,
+        /// unless the match ended or it was the last to leave.
         /// </summary>
         public bool ResumeDirect()
         {
@@ -495,7 +514,7 @@ namespace BrainCloud
         /// }
         ///
         /// # DIRECT_STATUS
-        /// Direct connect progress, only with EnableDirectConnect on. Sent on register, on change, and
+        /// Direct connect progress, only with EnableDirectStatus on. Sent on register, on change, and
         /// each second while timers move. No addresses.
         /// stage: None, Gathering, Punching, Reached (waiting for ROOM_READY), Failed (relay used), Connected.
         /// peers[].state: punching, reached; then waiting, connected, quiet (2s+ silent), left, lost.
