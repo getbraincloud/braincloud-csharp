@@ -3,6 +3,24 @@
 // brainCloud client source code
 //----------------------------------------------------
 
+// BEGIN cipher selection: keep identical in DirectPacket.cs, ChaCha20Poly1305.cs, AppleChaCha20Poly1305.cs
+// and RuntimeChaCha20Poly1305.cs (check_cryptokit.sh compares them).
+#if BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION
+// Unity's Apple players (not the Editor): CryptoKit through the plugin. iOS and tvOS from Unity 2021.3, which builds Swift.
+#if !UNITY_EDITOR && (((UNITY_IOS || UNITY_TVOS) && UNITY_2021_3_OR_NEWER) || UNITY_VISIONOS || UNITY_STANDALONE_OSX)
+#define BRAINCLOUD_DIRECT_CONNECT_CRYPTOKIT
+#endif
+// .NET 8 or later (Godot, .NET): the runtime's own, which is CryptoKit on Apple platforms.
+#if NET8_0_OR_GREATER
+#define BRAINCLOUD_DIRECT_CONNECT_RUNTIME_CIPHER
+#endif
+// This library's own, as the fallback. Not in Apple builds whose runtime has the OS one, or when asked.
+#if !(BRAINCLOUD_DIRECT_CONNECT_CRYPTOKIT || BRAINCLOUD_DIRECT_CONNECT_OS_ENCRYPTION_ONLY || (NET8_0_OR_GREATER && (GODOT_MACOS || MACOS)) || (NET9_0_OR_GREATER && (GODOT_IOS || IOS || TVOS || MACCATALYST)))
+#define BRAINCLOUD_DIRECT_CONNECT_MANAGED_CIPHER
+#endif
+#endif
+// END cipher selection
+
 namespace BrainCloud.Internal
 {
     using System;
@@ -302,7 +320,7 @@ namespace BrainCloud.Internal
         }
     }
 
-#if BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION
+#if BRAINCLOUD_DIRECT_CONNECT_MANAGED_CIPHER
     /// ChaCha20-Poly1305 as implemented in this library.
     internal sealed class ManagedChaCha20Poly1305 : IDirectAead
     {
@@ -320,20 +338,32 @@ namespace BrainCloud.Internal
 
     /// <summary>
     /// Which implementation protects direct-connect traffic with each cipher. hmac-sha256 (and HKDF
-    /// key derivation, which does not encrypt) is always available. chacha20-poly1305 needs an
-    /// implementation: this library's is compiled in only when the game defines the scripting symbol
-    /// BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION. Without it the library has no encryption code, so a game
-    /// need not declare any to app stores (as Apple asks) unless it chose to. Define it for each
-    /// platform to use encrypted direct connect, which some lobby types require.
+    /// key derivation, which does not encrypt) is always available. chacha20-poly1305 exists only when
+    /// the game defines the scripting symbol BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION, and then comes from
+    /// the operating system where it can (CryptoKit on Apple platforms), else from this library. Without
+    /// it the library has no encryption code, so a game need not declare any to app stores (as Apple
+    /// asks) unless it chose to.
     /// </summary>
     internal static class DirectCipher
     {
         private static readonly IDirectAead s_hmacSha256 = new HmacSha256Authentication();
-#if BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION
-        private static volatile IDirectAead s_chaCha20Poly1305 = new ManagedChaCha20Poly1305();
-#else
-        private static volatile IDirectAead s_chaCha20Poly1305 = null;
+        private static volatile IDirectAead s_chaCha20Poly1305 = defaultChaCha20Poly1305();
+
+        // The operating system's where this device has it, else this library's, else none
+        private static IDirectAead defaultChaCha20Poly1305()
+        {
+#if BRAINCLOUD_DIRECT_CONNECT_CRYPTOKIT
+            if (AppleChaCha20Poly1305.IsAvailable()) return new AppleChaCha20Poly1305();
 #endif
+#if BRAINCLOUD_DIRECT_CONNECT_RUNTIME_CIPHER
+            if (RuntimeChaCha20Poly1305.IsAvailable()) return new RuntimeChaCha20Poly1305();
+#endif
+#if BRAINCLOUD_DIRECT_CONNECT_MANAGED_CIPHER
+            return new ManagedChaCha20Poly1305();
+#else
+            return null;
+#endif
+        }
 
         /// The implementation of in_cipher, or null when there is none.
         public static IDirectAead For(string in_cipher)
