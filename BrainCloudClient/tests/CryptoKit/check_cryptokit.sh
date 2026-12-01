@@ -65,6 +65,10 @@ build_mono unity-mac-missing "$ENCRYPTION;UNITY_STANDALONE_OSX"
 echo "== Unity Mac player without the plugin"
 (cd "$WORK/unity-mac-missing" && mono check.exe missing)
 
+build_mono no-encryption "UNITY_STANDALONE_OSX"
+echo "== Build without BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION"
+(cd "$WORK/no-encryption" && mono check.exe none)
+
 build_net unity-mac-arm64 "$LATEST" "$ENCRYPTION;UNITY_STANDALONE_OSX"
 cp "$PLUGIN" "$WORK/unity-mac-arm64/out/libBrainCloudDirectCrypto.dylib"
 run_net unity-mac-arm64 verify "$WORK/cases.txt" AppleChaCha20Poly1305 absent

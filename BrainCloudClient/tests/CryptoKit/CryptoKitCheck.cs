@@ -8,6 +8,7 @@
 //   verify <file> <implementation> compiled|absent   check that implementation against the cases, and
 //                                                    whether the library's own cipher is in the build
 //   missing                                          Mac player without the plugin: no chacha20-poly1305
+//   none                                             encryption not defined: no chacha20-poly1305
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -28,6 +29,7 @@ static class CryptoKitCheck
             case "gen": generate(in_args[1], int.Parse(in_args[2])); break;
             case "verify": verify(in_args[1], in_args[2], in_args[3] == "compiled"); break;
             case "missing": missing(); break;
+            case "none": none(); break;
             default: throw new ArgumentException(in_args[0]);
         }
         string what = string.Join(" ", in_args.Where(a => !a.Contains("/")));
@@ -73,6 +75,7 @@ static class CryptoKitCheck
         expectManagedCipher(in_managedCompiled);
         IDirectAead aead = DirectCipher.For(CHACHA);
         expect(implementation() == in_implementation, "uses " + in_implementation + ", got " + implementation());
+        expect(DirectCipher.ChaCha20Poly1305Missing == null && DirectCipher.TakeChaCha20Poly1305MissingNote() == null, "nothing to log when it has one");
         if (aead == null) return;
         expect(DirectPacket.SupportedCiphers.SequenceEqual(new[] { CHACHA, HMAC }), "offers chacha20-poly1305 then hmac-sha256");
 
@@ -139,6 +142,24 @@ static class CryptoKitCheck
         expectManagedCipher(false);
         expect(DirectCipher.For(CHACHA) == null, "no chacha20-poly1305 without the plugin");
         expect(DirectPacket.SupportedCiphers.SequenceEqual(new[] { HMAC }), "offers hmac-sha256 only");
+        expectMissingNoteOnce("the CryptoKit plugin did not load");
+    }
+
+    // A game that did not define BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION is told so once
+    static void none()
+    {
+        expectManagedCipher(false);
+        expect(DirectCipher.For(CHACHA) == null, "no chacha20-poly1305 without the symbol");
+        expectMissingNoteOnce("BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION is not defined");
+    }
+
+    // The reason is given once, for the library to log, then never again
+    static void expectMissingNoteOnce(string in_reason)
+    {
+        string missing = DirectCipher.ChaCha20Poly1305Missing;
+        expect(missing != null && missing.Contains(in_reason), "why: " + missing);
+        expect(DirectCipher.TakeChaCha20Poly1305MissingNote() == missing, "the note is given the first time");
+        expect(DirectCipher.TakeChaCha20Poly1305MissingNote() == null, "and only once");
     }
 
     // The point of an Apple build: none of the library's own encryption is compiled in

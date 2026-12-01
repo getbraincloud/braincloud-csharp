@@ -347,13 +347,17 @@ namespace BrainCloud.Internal
     internal static class DirectCipher
     {
         private static readonly IDirectAead s_hmacSha256 = new HmacSha256Authentication();
+        // Initialised before the default below, which sets it
+        private static string s_chaCha20Poly1305Missing = null;
+        private static int s_missingNoteTaken;
         private static volatile IDirectAead s_chaCha20Poly1305 = defaultChaCha20Poly1305();
 
-        // The operating system's where this device has it, else this library's, else none
+        // The operating system's where this device has it, else this library's, else none (and why)
         private static IDirectAead defaultChaCha20Poly1305()
         {
 #if BRAINCLOUD_DIRECT_CONNECT_CRYPTOKIT
-            if (AppleChaCha20Poly1305.IsAvailable()) return new AppleChaCha20Poly1305();
+            string appleMissing;
+            if (AppleChaCha20Poly1305.IsAvailable(out appleMissing)) return new AppleChaCha20Poly1305();
 #endif
 #if BRAINCLOUD_DIRECT_CONNECT_RUNTIME_CIPHER
             if (RuntimeChaCha20Poly1305.IsAvailable()) return new RuntimeChaCha20Poly1305();
@@ -361,8 +365,30 @@ namespace BrainCloud.Internal
 #if BRAINCLOUD_DIRECT_CONNECT_MANAGED_CIPHER
             return new ManagedChaCha20Poly1305();
 #else
+#if BRAINCLOUD_DIRECT_CONNECT_CRYPTOKIT
+            s_chaCha20Poly1305Missing = appleMissing;
+#elif BRAINCLOUD_DIRECT_CONNECT_RUNTIME_CIPHER
+            s_chaCha20Poly1305Missing = "the .NET runtime has no ChaCha20-Poly1305 on this platform";
+#elif BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION
+            s_chaCha20Poly1305Missing = "BRAINCLOUD_DIRECT_CONNECT_OS_ENCRYPTION_ONLY is defined and this build has no operating system ChaCha20-Poly1305";
+#else
+            s_chaCha20Poly1305Missing = "BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION is not defined";
+#endif
             return null;
 #endif
+        }
+
+        /// Why there is no chacha20-poly1305 by default, or null when there is one.
+        internal static string ChaCha20Poly1305Missing { get { return s_chaCha20Poly1305Missing; } }
+
+        /// <summary>
+        /// Why there is no chacha20-poly1305, the first time it is asked while there is none, so the
+        /// library can log once that direct traffic is authenticated only. Null otherwise.
+        /// </summary>
+        internal static string TakeChaCha20Poly1305MissingNote()
+        {
+            if (s_chaCha20Poly1305 != null || s_chaCha20Poly1305Missing == null) return null;
+            return System.Threading.Interlocked.Exchange(ref s_missingNoteTaken, 1) == 0 ? s_chaCha20Poly1305Missing : null;
         }
 
         /// The implementation of in_cipher, or null when there is none.

@@ -54,26 +54,25 @@ namespace BrainCloud.Internal
 
         private static readonly byte[] NO_AAD = new byte[0];
 
-        /// Whether this device's CryptoKit has ChaCha20-Poly1305. Never throws.
-        public static bool IsAvailable()
+        /// Whether this device's CryptoKit has ChaCha20-Poly1305, and if not, why not. Never throws.
+        public static bool IsAvailable(out string out_missing)
         {
             try
             {
-                return bc_direct_chacha20poly1305_available() == 1;
+                if (bc_direct_chacha20poly1305_available() == 1)
+                {
+                    out_missing = null;
+                    return true;
+                }
+                out_missing = "this OS version has no CryptoKit ChaCha20-Poly1305 (it needs iOS or tvOS 13, or macOS 10.15)";
+                return false;
             }
             catch (Exception e)
             {
                 // The plugin is missing or would not load, e.g. a bundle signed by another team
-                logUnavailable(e);
+                out_missing = "the CryptoKit plugin did not load (" + e.GetType().Name + ": " + e.Message + ")";
                 return false;
             }
-        }
-
-        private static void logUnavailable(Exception in_error)
-        {
-#if UNITY_5_3_OR_NEWER
-            UnityEngine.Debug.LogWarning("brainCloud direct connect: no encryption, the CryptoKit plugin did not load: " + in_error.GetType().Name + ": " + in_error.Message);
-#endif
         }
 
         public byte[] Seal(byte[] in_key, byte[] in_nonce, byte[] in_aad, byte[] in_plaintext, int in_offset, int in_length)
