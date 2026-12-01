@@ -493,6 +493,20 @@ namespace BrainCloud
         public static readonly ServiceOperation RoomKeepAlive = new ServiceOperation("ROOM_KEEP_ALIVE");
         public static readonly ServiceOperation RoomStopped = new ServiceOperation("ROOM_STOPPED");
 
+        // Lobby events
+        public static readonly ServiceOperation RoomReady = new ServiceOperation("ROOM_READY");
+        public static readonly ServiceOperation DirectConnect = new ServiceOperation("DIRECT_CONNECT");
+        public static readonly ServiceOperation DirectConnectCandidates = new ServiceOperation("DIRECT_CONNECT_CANDIDATES");
+        public static readonly ServiceOperation DirectConnectFailed = new ServiceOperation("DIRECT_CONNECT_FAILED");
+
+        // Relay system messages ("op")
+        public static readonly ServiceOperation RelayConnect = new ServiceOperation("CONNECT");
+        public static readonly ServiceOperation RelayNetId = new ServiceOperation("NET_ID");
+        public static readonly ServiceOperation RelayDisconnect = new ServiceOperation("DISCONNECT");
+        public static readonly ServiceOperation RelayMigrateOwner = new ServiceOperation("MIGRATE_OWNER");
+        public static readonly ServiceOperation RelayEndMatch = new ServiceOperation("END_MATCH");
+        public static readonly ServiceOperation RelayDirectStatus = new ServiceOperation("DIRECT_STATUS");
+
         
         //ItemCatalog
         public static readonly ServiceOperation GetCatalogItemDefinition = new ServiceOperation("GET_CATALOG_ITEM_DEFINITION");

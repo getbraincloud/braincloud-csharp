@@ -550,7 +550,7 @@ namespace BrainCloud.Internal
         /// </summary>
         internal static string ForFailureCallback(string in_operation, string in_json)
         {
-            bool directConnect = in_operation != null && in_operation.StartsWith("direct_connect", StringComparison.Ordinal);
+            bool directConnect = DirectConnector.isDirectConnectEvent(in_operation);
             return directConnect ? "RTT connection closed" : in_json;
         }
 

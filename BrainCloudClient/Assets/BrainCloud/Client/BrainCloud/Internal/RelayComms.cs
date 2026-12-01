@@ -192,6 +192,9 @@ namespace BrainCloud.Internal
         /// Test hook: the current direct connection, if any.
         internal DirectMeshTransport MeshForTests { get { return m_mesh; } }
 
+        /// The running direct mesh, or null.
+        internal DirectMeshTransport Mesh { get { return m_mesh; } }
+
         private string myCxId { get { return CxIdForTests ?? m_clientRef.RTTConnectionID; } }
 
         /// <summary>
@@ -215,11 +218,168 @@ namespace BrainCloud.Internal
         public void RegisterSystemCallback(RelaySystemCallback in_callback)
         {
             m_registeredSystemCallback = in_callback;
+            // Resend the current DIRECT_STATUS next Update
+            m_lastDirectStatusKey = null;
         }
 
         public void DeregisterSystemCallback()
         {
             m_registeredSystemCallback = null;
+        }
+
+        /// <summary>
+        /// Retries peers lost to silence with this match's keys. False outside a running direct match.
+        /// </summary>
+        public bool ResumeDirect()
+        {
+            return m_mesh != null && m_mesh.Resume(m_clientRef.NowMs);
+        }
+
+        /// How long a left direct match stays resumable.
+        internal const int DIRECT_RESUME_WINDOW_MS = DirectMeshTransport.RESUME_WINDOW_MS;
+
+        /// Test hooks: resume window and keep-mapping interval in place of the defaults.
+        internal int ResumeWindowMsForTests { get; set; }
+        internal int KeepMappingMsForTests { get; set; }
+        internal int KeepMappingsSentForTests { get; private set; }
+
+        /// DIRECT_STATUS to the system callback; off by default.
+        internal bool DirectStatusEnabled
+        {
+            get { return m_directStatusEnabled; }
+            set
+            {
+                m_directStatusEnabled = value;
+                m_lastDirectStatusKey = null;
+            }
+        }
+
+        /// Lobby of a resumable left match, or null.
+        internal string ResumableDirectLobbyId { get { return m_resumeTicket != null ? m_resumeTicket.LobbyId : null; } }
+
+        private void keepResumeTicket(DirectMeshTransport in_mesh)
+        {
+            if (in_mesh.ResumeTicket == null) return;
+            discardResumeTicket();
+            m_resumeTicket = in_mesh.ResumeTicket;
+            m_resumeTicketAtMs = m_clientRef.NowMs;
+            m_resumeKeepMappingMs = m_resumeTicketAtMs;
+        }
+
+        // Drops a kept match: socket and keys
+        private void discardResumeTicket()
+        {
+            if (m_resumeTicket == null) return;
+            try { m_resumeTicket.Socket.Close(); } catch (Exception) { }
+            m_resumeTicket.Session.Clear();
+            m_resumeTicket = null;
+        }
+
+        // Keeps the kept socket's router mapping open while resumable
+        private void keepResumeMappings()
+        {
+            long now = m_clientRef.NowMs;
+            if (now - m_resumeKeepMappingMs < (KeepMappingMsForTests > 0 ? KeepMappingMsForTests : DirectConnector.KEEP_MAPPING_MS)) return;
+            m_resumeKeepMappingMs = now;
+            foreach (DirectPeer peer in m_resumeTicket.Peers)
+            {
+                DirectMeshTransport.SendKeepMapping(m_resumeTicket.Socket, peer.Address);
+                ++KeepMappingsSentForTests;
+            }
+        }
+
+        /// Snapshot for DIRECT_STATUS.
+        internal DirectConnectStatus BuildDirectConnectStatus()
+        {
+            var status = new DirectConnectStatus();
+            NatProbe probe = m_clientRef.DirectConnectProbe;
+            status.Enabled = probe.Enabled;
+            status.NetworkTest = probe.State.ToString();
+            if (probe.LastReport != null)
+            {
+                status.NatMapping = probe.LastReport.Mapping;
+                status.UdpWorks = probe.LastReport.Udp;
+            }
+
+            DirectMeshTransport mesh = m_mesh;
+            if (mesh != null)
+            {
+                status.Stage = DirectConnectStatus.STAGE_CONNECTED;
+                status.LobbyId = mesh.LobbyId;
+                status.LastEvent = mesh.LastNote;
+                status.Peers = mesh.PeerStatuses(m_clientRef.NowMs);
+                return status;
+            }
+
+            DirectConnector connector = m_clientRef.DirectConnector;
+            status.Stage = connector.State == DirectConnector.AttemptState.Connected
+                ? DirectConnectStatus.STAGE_REACHED
+                : connector.State.ToString();
+            status.LobbyId = connector.LobbyId;
+            status.LastEvent = connector.LastNote;
+            status.MsLeft = connector.MsLeft;
+            foreach (DirectPeer peer in connector.Peers)
+            {
+                string state = peer.Reached ? DirectPeerStatus.REACHED : DirectPeerStatus.PUNCHING;
+                status.Peers.Add(new DirectPeerStatus(peer.CxId, peer.NetId, state, peer.Reached ? peer.RoundTripMs : -1, -1));
+            }
+            status.Peers.Sort((a, b) => a.NetId.CompareTo(b.NetId));
+            return status;
+        }
+
+        // DIRECT_STATUS on change, or each second while timers move
+        private void updateDirectConnectStatus()
+        {
+            // Opted-in games only
+            if (m_registeredSystemCallback == null || !m_directStatusEnabled) return;
+            long now = m_clientRef.NowMs;
+            if (m_lastDirectStatusKey != null && now - m_lastDirectStatusCheckMs < DIRECT_STATUS_CHECK_MS) return;
+            m_lastDirectStatusCheckMs = now;
+
+            DirectConnectStatus status = BuildDirectConnectStatus();
+            var key = new System.Text.StringBuilder();
+            key.Append(status.Enabled).Append('|').Append(status.NetworkTest).Append('|').Append(status.NatMapping)
+               .Append('|').Append(status.UdpWorks).Append('|').Append(status.Stage).Append('|').Append(status.LobbyId)
+               .Append('|').Append(status.LastEvent);
+            foreach (DirectPeerStatus peer in status.Peers) key.Append('|').Append(peer.NetId).Append(':').Append(peer.State);
+            string keyText = key.ToString();
+
+            bool timed = status.Stage == DirectConnectStatus.STAGE_GATHERING || status.Stage == DirectConnectStatus.STAGE_PUNCHING ||
+                status.Stage == DirectConnectStatus.STAGE_CONNECTED;
+            if (keyText == m_lastDirectStatusKey && !(timed && now - m_lastDirectStatusFireMs >= DIRECT_STATUS_REFRESH_MS)) return;
+            m_lastDirectStatusKey = keyText;
+            m_lastDirectStatusFireMs = now;
+            queueSystemEvent(directStatusJson(status));
+        }
+
+        private string directStatusJson(DirectConnectStatus in_status)
+        {
+            var json = new Dictionary<string, object>();
+            json[OperationParam.RelaySystemOp.Value] = ServiceOperation.RelayDirectStatus.Value;
+            json[OperationParam.DirectStatusEnabled.Value] = in_status.Enabled;
+            json[OperationParam.DirectStatusNetworkTest.Value] = in_status.NetworkTest;
+            if (in_status.NatMapping != null) json[OperationParam.DirectStatusNatMapping.Value] = in_status.NatMapping;
+            json[OperationParam.DirectStatusUdp.Value] = in_status.UdpWorks;
+            json[OperationParam.DirectStatusStage.Value] = in_status.Stage;
+            if (in_status.LobbyId != null) json[OperationParam.DirectStatusLobbyId.Value] = in_status.LobbyId;
+            json[OperationParam.DirectStatusMsLeft.Value] = in_status.MsLeft;
+            if (in_status.LastEvent != null) json[OperationParam.DirectStatusLastEvent.Value] = in_status.LastEvent;
+            var peers = new List<object>();
+            foreach (DirectPeerStatus peer in in_status.Peers)
+            {
+                var entry = new Dictionary<string, object>();
+                // profileId from the cxId, as other system messages carry it
+                string[] parts = peer.CxId != null ? peer.CxId.Split(':') : new string[0];
+                if (parts.Length == 3) entry[OperationParam.RelaySystemProfileId.Value] = parts[1];
+                entry[OperationParam.RelaySystemCxId.Value] = peer.CxId;
+                entry[OperationParam.RelaySystemNetId.Value] = peer.NetId;
+                entry[OperationParam.DirectStatusPeerState.Value] = peer.State;
+                entry[OperationParam.DirectStatusPeerRttMs.Value] = peer.RoundTripMs;
+                entry[OperationParam.DirectStatusPeerSilentMs.Value] = peer.SilentMs;
+                peers.Add(entry);
+            }
+            json[OperationParam.DirectStatusPeers.Value] = peers;
+            return m_clientRef.SerializeJson(json);
         }
 
         public void QueueError(string message)
@@ -370,11 +530,19 @@ namespace BrainCloud.Internal
         /// </summary>
         public void Update()
         {
+            updateDirectConnectStatus();
+
             // A direct connection that has ended, still delivering END_MATCH
             if (m_closingMesh != null && !m_closingMesh.UpdateClosing(m_clientRef.NowMs))
             {
+                keepResumeTicket(m_closingMesh);
                 m_closingMesh = null;
             }
+            if (m_resumeTicket != null && m_clientRef.NowMs - m_resumeTicketAtMs > (ResumeWindowMsForTests > 0 ? ResumeWindowMsForTests : DIRECT_RESUME_WINDOW_MS))
+            {
+                discardResumeTicket();
+            }
+            if (m_resumeTicket != null) keepResumeMappings();
 
             // The mesh polls its socket and runs its own peers, pings and resends
             if (m_mesh != null)
@@ -598,8 +766,11 @@ namespace BrainCloud.Internal
             {
                 // If the match just ended, Update finishes delivering END_MATCH
                 if (m_closingMesh != null) m_closingMesh.CloseNow();
-                m_closingMesh = m_mesh.Close(m_clientRef.NowMs) ? m_mesh : null;
+                // Mid-match: keep what a resume needs
+                DirectMeshTransport mesh = m_mesh;
                 m_mesh = null;
+                if (mesh.Close(m_clientRef.NowMs, true)) m_closingMesh = mesh;
+                else keepResumeTicket(mesh);
             }
 
             // cleanup UDP stuff
@@ -700,6 +871,16 @@ namespace BrainCloud.Internal
                         DirectConnection connection = TakeDirectConnectionForTests != null
                             ? TakeDirectConnectionForTests(m_connectOptions.lobbyId)
                             : m_clientRef.DirectConnector.TakeConnection(m_connectOptions.lobbyId);
+                        if (connection == null && m_resumeTicket != null && m_resumeTicket.LobbyId == m_connectOptions.lobbyId)
+                        {
+                            // Resume a left match: own socket and keys, no new attempt
+                            connection = m_resumeTicket;
+                            m_resumeTicket = null;
+                        }
+                        else
+                        {
+                            discardResumeTicket();
+                        }
                         if (connection == null)
                         {
                             m_connectionType = RelayConnectionType.INVALID;
@@ -875,79 +1056,72 @@ namespace BrainCloud.Internal
 #endif
 
             Dictionary<string, object> parsedDict = (Dictionary<string, object>)JsonReader.Deserialize(jsonMessage);
-            switch (parsedDict["op"] as string)
+            string op = parsedDict[OperationParam.RelaySystemOp.Value] as string;
+            if (op == ServiceOperation.RelayConnect.Value)
             {
-                case "CONNECT":
+                int netId = (int)parsedDict[OperationParam.RelaySystemNetId.Value];
+                string cxId = parsedDict[OperationParam.RelaySystemCxId.Value] as string;
+                m_cxIdToNetId[cxId] = netId;
+                m_netIdToCxId[netId] = cxId;
+                if (cxId == myCxId && !m_bIsConnected)
+                {
+                    m_netId = netId;
+                    m_ownerCxId = parsedDict[OperationParam.RelaySystemOwnerCxId.Value] as string;
+                    m_bIsConnected = true;
+                    m_lastNowMS = m_clientRef.NowMs;
+                    m_resendConnectRequest = false;
+                    queueConnectSuccessEvent(jsonMessage);
+                }
+            }
+            else if (op == ServiceOperation.RelayNetId.Value)
+            {
+                int netId = (int)parsedDict[OperationParam.RelaySystemNetId.Value];
+                string cxId = parsedDict[OperationParam.RelaySystemCxId.Value] as string;
+                m_cxIdToNetId[cxId] = netId;
+                m_netIdToCxId[netId] = cxId;
+
+                int[] packetIdArray = null;
+
+                if (parsedDict.ContainsKey(OperationParam.RelaySystemOrderedPacketIds.Value))
+                {
+                    packetIdArray = parsedDict[OperationParam.RelaySystemOrderedPacketIds.Value] as int[];
+                }
+
+                if (packetIdArray != null)
+                {
+                    for (int channelID = 0; channelID < packetIdArray.Length; channelID++)
                     {
-                        int netId = (int)parsedDict["netId"];
-                        string cxId = parsedDict["cxId"] as string;
-                        m_cxIdToNetId[cxId] = netId;
-                        m_netIdToCxId[netId] = cxId;
-                        if (cxId == myCxId && !m_bIsConnected)
+                        int packetID = packetIdArray[channelID];
+                        if (packetID != 0)
                         {
-                            m_netId = netId;
-                            m_ownerCxId = parsedDict["ownerCxId"] as string;
-                            m_bIsConnected = true;
-                            m_lastNowMS = m_clientRef.NowMs;
-                            m_resendConnectRequest = false;
-                            queueConnectSuccessEvent(jsonMessage);
-                        }
-                        break;
-                    }
-                case "NET_ID":
-                    {
-                        int netId = (int)parsedDict["netId"];
-                        string cxId = parsedDict["cxId"] as string;
-                        m_cxIdToNetId[cxId] = netId;
-                        m_netIdToCxId[netId] = cxId;
-
-                        int[] packetIdArray = null;
-
-                        if (parsedDict.ContainsKey("orderedPacketIds"))
-                        {
-                            packetIdArray = parsedDict["orderedPacketIds"] as int[];
-                        }
-
-                        if (packetIdArray != null)
-                        {
-                            for (int channelID = 0; channelID < packetIdArray.Length; channelID++)
+                            m_channel.SetTrackedPacketId(channelID, netId, packetID);
+                            if (m_clientRef.LoggingEnabled)
                             {
-                                int packetID = packetIdArray[channelID];
-                                if (packetID != 0)
-                                {
-                                    m_channel.SetTrackedPacketId(channelID, netId, packetID);
-                                    if (m_clientRef.LoggingEnabled)
-                                    {
-                                        m_clientRef.Log($"Added tracked packetId {packetID} for netID {netId} at channel {channelID}");
-                                    }
-                                }
+                                m_clientRef.Log($"Added tracked packetId {packetID} for netID {netId} at channel {channelID}");
                             }
                         }
-                        break;
                     }
-                case "MIGRATE_OWNER":
-                    {
-                        m_ownerCxId = parsedDict["cxId"] as string;
-                        break;
-                    }
-                case "DISCONNECT":
-                    {
-                        string cxId = parsedDict["cxId"] as string;
-                        if (cxId == m_clientRef.RTTService.getRTTConnectionID())
-                        {
-                            // We are the one that got disconnected!
-                            disconnect();
-                            queueErrorEvent("Disconnected by server");
-                            return;
-                        }
-                        break;
-                    }
-                case "END_MATCH":
-                    {
-                        m_endMatchRequested = true;
-                        disconnect();
-                        break;
-                    }
+                }
+            }
+            else if (op == ServiceOperation.RelayMigrateOwner.Value)
+            {
+                m_ownerCxId = parsedDict[OperationParam.RelaySystemCxId.Value] as string;
+            }
+            else if (op == ServiceOperation.RelayDisconnect.Value)
+            {
+                string cxId = parsedDict[OperationParam.RelaySystemCxId.Value] as string;
+                if (cxId == m_clientRef.RTTService.getRTTConnectionID())
+                {
+                    // We are the one that got disconnected!
+                    disconnect();
+                    queueErrorEvent("Disconnected by server");
+                    return;
+                }
+            }
+            else if (op == ServiceOperation.RelayEndMatch.Value)
+            {
+                m_endMatchRequested = true;
+                disconnect();
             }
 
             queueSystemEvent(jsonMessage);
@@ -1231,6 +1405,17 @@ namespace BrainCloud.Internal
 
         private RelayCallback m_registeredRelayCallback = null;
         private RelaySystemCallback m_registeredSystemCallback = null;
+        private string m_lastDirectStatusKey = null;
+        // Left direct match, kept DIRECT_RESUME_WINDOW_MS
+        private DirectConnection m_resumeTicket = null;
+        private long m_resumeTicketAtMs = 0;
+        private long m_resumeKeepMappingMs = 0;
+        private bool m_directStatusEnabled = false;
+        private long m_lastDirectStatusCheckMs = 0;
+        private long m_lastDirectStatusFireMs = 0;
+        // Change check interval, and refresh while timers move
+        private const int DIRECT_STATUS_CHECK_MS = 100;
+        private const int DIRECT_STATUS_REFRESH_MS = 1000;
 
         private enum EventType
         {
