@@ -70,6 +70,8 @@ If you plan on installing brainCloud via the Package Manager you must delete the
 - `Assets > BrainCloud`
 - `Assets > Plugins > Android > brainCloudUnity`
 - `Assets > Plugins > iOS > RegionLocaleNative`
+- `Assets > Plugins > iOS > BrainCloudDirectCrypto`
+- `Assets > Plugins > macOS > BrainCloudDirectCrypto`
 
 If you do not have any additional Plugins then it is safe to delete the root `Assets > Plugins` folder.
 
@@ -200,12 +202,38 @@ The library's encryption is compiled only when your project defines the scriptin
 
 If you define it for some platforms and not others, a lobby that mixes players from both uses authentication only, unless its lobby type requires encryption.
 
+### Where the encryption comes from
+
+With the symbol defined, the library encrypts with the operating system's ChaCha20-Poly1305 where it can, and compiles in its own implementation only for builds that may need it:
+
+| Build | Encryption used | Library's own compiled in |
+| --- | --- | --- |
+| Unity players for macOS, and for iOS, tvOS and visionOS with Unity 2021.3 or later | Apple's CryptoKit, through the brainCloud plugin | No |
+| Godot (C#) and .NET 8 or later, for macOS | .NET's own, which is CryptoKit | No |
+| Godot (C#) and .NET 9 or later, for iOS, tvOS and Mac Catalyst | .NET's own, which is CryptoKit | No |
+| Godot (C#) and .NET 8 or later, for other platforms | .NET's own where the operating system has it (for example Windows 11 and Linux), otherwise the library's (for example Windows 10) | Yes |
+| Unity for other platforms, Unity before 2021.3 on iOS and tvOS, the Unity Editor, and Godot or .NET before the versions above | The library's own | Yes |
+
+**Unity plugin.** On Apple platforms Unity uses a small plugin that ships with brainCloud and is included in your build only when the symbol is defined:
+
+- **iOS, tvOS and visionOS:** `Plugins/iOS/BrainCloudDirectCrypto.swift`, which Unity adds to your Xcode project. Unity builds Swift plugins from 2021.3.
+- **macOS:** `Plugins/macOS/BrainCloudDirectCrypto.bundle`, built for both Apple silicon and Intel Macs. Sign it with the rest of your app when you sign for the Mac App Store or for notarization.
+
+Define the symbol in **Scripting Define Symbols** (above), not only in a `csc.rsp` file: Unity includes the plugin based on Player Settings. The Unity Editor always uses the library's own encryption, so Play mode behaves the same whichever platform is selected.
+
+**Godot iOS.** Godot 4.4 to 4.7 create C# projects for .NET 8, which has no ChaCha20-Poly1305 on iOS. To use CryptoKit, set `<TargetFramework>net10.0</TargetFramework>` (the current long-term support release; .NET 9 also works) in your project's `.csproj`. On .NET 8 your iOS export uses the library's own encryption.
+
+**Other .NET builds for Apple platforms.** A .NET app for macOS built with a plain target framework such as `net8.0` (rather than `net8.0-macos`) cannot be recognised as an Apple build when it compiles, so it gets the library's own encryption as a fallback. Define `BRAINCLOUD_DIRECT_CONNECT_OS_ENCRYPTION_ONLY` as well to leave it out: the build then uses only the operating system's encryption, and a device without it cannot encrypt.
+
+**Older devices.** CryptoKit needs iOS or tvOS 13, or macOS 10.15. On an older device, a build without the library's own encryption cannot encrypt, so its lobbies use authentication only, or the relay server if the lobby type requires encryption.
+
 ### App store export compliance
 
 App stores ask whether your app uses encryption. Apple, for example, asks whether your app implements standard encryption algorithms "instead of, or in addition to" the operating system's own, and uses the answer to decide what export compliance documentation you must provide. Your answer depends on what your game includes, and whether the symbol above is defined is part of that:
 
 - **Without `BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION`**, direct connect uses cryptography only to authenticate packets and to derive the keys for that (HMAC-SHA256 and HKDF-SHA256). Under US and EU export rules, cryptography limited to authentication and data integrity is generally not treated as encryption, and Apple's questionnaire lists encryption "limited to authentication" among its exemptions.
-- **With `BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION`**, your game contains a standard encryption algorithm (ChaCha20-Poly1305, RFC 8439) implemented in the library rather than taken from the operating system. On Apple's questionnaire that is a standard algorithm used in addition to the operating system's; for an app distributed in France, Apple then asks for a French encryption declaration.
+- **With `BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION`, in a build that does not compile in the library's own encryption** ([table above](#where-the-encryption-comes-from)), direct connect encrypts only with the operating system's own encryption. On Apple's questionnaire, that is using "the encryption within Apple's operating system", for which Apple asks for no export compliance documentation.
+- **With `BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION`, in any other build**, your game contains a standard encryption algorithm (ChaCha20-Poly1305, RFC 8439) implemented in the library rather than taken from the operating system. Check what the stores you publish in ask about that.
 
 The rest of your game matters too: other features, plugins and SDKs can each change the answer.
 

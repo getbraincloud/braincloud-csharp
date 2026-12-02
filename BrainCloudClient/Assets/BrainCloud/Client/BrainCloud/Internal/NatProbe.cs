@@ -239,6 +239,13 @@ namespace BrainCloud.Internal
         /// Sends a finished test's report, while direct connect is on.
         private void send(NatReport in_report)
         {
+            // Once, even with logging off: authentication-only direct traffic should not be a surprise
+            string missing = DirectCipher.TakeChaCha20Poly1305MissingNote();
+            if (missing != null)
+            {
+                m_clientRef.Log("Direct connect: no encryption, so direct traffic is authenticated only (hmac-sha256): " + missing, true);
+            }
+
             if (loggingEnabled)
             {
                 m_clientRef.Log("Direct connect network report: mapping " + in_report.Mapping + ", UDP " + (in_report.Udp ? "works" : "got no answer") +

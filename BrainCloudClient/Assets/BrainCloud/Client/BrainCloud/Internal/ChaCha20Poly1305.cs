@@ -3,8 +3,25 @@
 // brainCloud client source code
 //----------------------------------------------------
 
-// Compiled only with BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION; otherwise the library has no encryption code (DirectCipher).
+// BEGIN cipher selection: keep identical in DirectPacket.cs, ChaCha20Poly1305.cs, AppleChaCha20Poly1305.cs
+// and RuntimeChaCha20Poly1305.cs (check_cryptokit.sh compares them).
 #if BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION
+// Unity's Apple players (not the Editor): CryptoKit through the plugin. iOS and tvOS from Unity 2021.3, which builds Swift.
+#if !UNITY_EDITOR && (((UNITY_IOS || UNITY_TVOS) && UNITY_2021_3_OR_NEWER) || UNITY_VISIONOS || UNITY_STANDALONE_OSX)
+#define BRAINCLOUD_DIRECT_CONNECT_CRYPTOKIT
+#endif
+// .NET 8 or later (Godot, .NET): the runtime's own, which is CryptoKit on Apple platforms.
+#if NET8_0_OR_GREATER
+#define BRAINCLOUD_DIRECT_CONNECT_RUNTIME_CIPHER
+#endif
+// This library's own, as the fallback. Not in Apple builds whose runtime has the OS one, or when asked.
+#if !(BRAINCLOUD_DIRECT_CONNECT_CRYPTOKIT || BRAINCLOUD_DIRECT_CONNECT_OS_ENCRYPTION_ONLY || (NET8_0_OR_GREATER && (GODOT_MACOS || MACOS)) || (NET9_0_OR_GREATER && (GODOT_IOS || IOS || TVOS || MACCATALYST)))
+#define BRAINCLOUD_DIRECT_CONNECT_MANAGED_CIPHER
+#endif
+#endif
+// END cipher selection
+
+#if BRAINCLOUD_DIRECT_CONNECT_MANAGED_CIPHER
 
 namespace BrainCloud.Internal
 {
