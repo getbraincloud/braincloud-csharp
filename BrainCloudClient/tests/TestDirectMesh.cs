@@ -568,6 +568,182 @@ namespace BrainCloudTests
         }
 
         [Test]
+        public void ALostPeer_IsTakenBack_OnlyWhenItResumesInALaterEpoch()
+        {
+            List<Node> nodes = Lobby(2);
+            StartAll(nodes);
+            Pump();
+
+            // B times out; same-epoch traffic doesn't bring it back
+            nodes[1].Paused = true;
+            Pump(DirectMeshTransport.PEER_TIMEOUT_MS / 1000 + 1, 1000);
+            Assert.That(nodes[0].Listener.Ops("DISCONNECT").Count(), Is.EqualTo(1));
+            nodes[1].Paused = false;
+            Pump(5, 100);
+            Assert.That(nodes[0].Listener.Ops("CONNECT").Count(), Is.EqualTo(2), "still lost");
+            // B still counts A connected from buffered pings; wait out the quiet
+            Pump(3, 1000);
+
+            // B resumes in place: new epoch, both reconnect
+            Assert.That(nodes[1].Mesh.Resume(m_now), Is.True);
+            Pump();
+            Assert.That(nodes[0].Listener.Ops("CONNECT").Count(), Is.EqualTo(3), "A takes B back");
+            Assert.That(nodes[1].Listener.Ops("DISCONNECT").Count(), Is.EqualTo(1), "B drops quiet A first");
+            Assert.That(nodes[1].Listener.Ops("CONNECT").Count(), Is.EqualTo(3), "B connects to A again");
+            Assert.That(nodes[0].Mesh.PeerStatuses(m_now).Single().State, Is.EqualTo(DirectPeerStatus.CONNECTED));
+
+            nodes[1].Mesh.SendRelay(Text("back"), Bit(0), true, true, 0, m_now);
+            Pump();
+            Assert.That(nodes[0].Listener.Texts(1).Last(), Is.EqualTo("back"));
+
+            // Nothing left to retry
+            Assert.That(nodes[1].Mesh.Resume(m_now), Is.False);
+        }
+
+        [Test]
+        public void LostPeers_GetKeepMappings_OnlyWithinTheResumeWindow()
+        {
+            List<Node> nodes = Lobby(2);
+            nodes[0].Mesh.KeepMappingMsForTests = 1000;
+            StartAll(nodes);
+            Pump();
+            nodes[1].Mesh.SendDisconnect();
+            nodes[1].Mesh.Close(m_now, true);
+            nodes[1].Paused = true;
+            Pump();
+            Assert.That(nodes[1].Mesh.ResumeTicket, Is.Not.Null);
+            Drain(nodes[1].Socket);
+
+            // B's kept socket hears from A while B can resume
+            Pump(10, 1000);
+            List<int> kept = Drain(nodes[1].Socket);
+            Assert.That(kept, Has.Count.GreaterThan(5));
+            Assert.That(kept, Is.All.EqualTo(1), "1-byte keep-mappings");
+
+            // Not after the window
+            Pump(DirectMeshTransport.RESUME_WINDOW_MS / 1000, 1000);
+            Drain(nodes[1].Socket);
+            Pump(10, 1000);
+            Assert.That(Drain(nodes[1].Socket), Is.Empty);
+        }
+
+        [Test]
+        public void AKeepMapping_IsDroppedUnread()
+        {
+            List<Node> nodes = Lobby(2);
+            StartAll(nodes);
+            Pump();
+            DirectMeshTransport.SendKeepMapping(nodes[1].Socket, (IPEndPoint)nodes[0].Socket.LocalEndPoint);
+            Pump();
+            Assert.That(nodes[0].Listener.Errors, Is.Empty);
+            Assert.That(nodes[0].Mesh.PeerStatuses(m_now).Single().State, Is.EqualTo(DirectPeerStatus.CONNECTED));
+        }
+
+        [Test]
+        public void TheLastToLeave_StopsTheRoom_AndKeepsNothingToResume()
+        {
+            List<Node> nodes = Lobby(2, in_keepAliveRateSecs: 30);
+            StartAll(nodes);
+            Pump();
+            nodes[1].Mesh.SendDisconnect();
+            nodes[1].Mesh.Close(m_now, true);
+            nodes[1].Paused = true;
+            // B listens briefly for others leaving with it
+            for (int i = 0; i < 40 && !nodes[1].Mesh.IsClosed; ++i)
+            {
+                Pump(1, 50);
+                nodes[1].Mesh.UpdateClosing(m_now);
+            }
+            Assert.That(nodes[1].Mesh.ResumeTicket, Is.Not.Null, "A still playing");
+
+            nodes[0].Mesh.SendDisconnect();
+            nodes[0].Mesh.Close(m_now, true);
+            Assert.That(nodes[0].Calls(ServiceOperation.RoomStopped).Count(), Is.EqualTo(1));
+            Assert.That(nodes[0].Mesh.ResumeTicket, Is.Null);
+        }
+
+        /// Datagram lengths waiting on a socket, read off.
+        private static List<int> Drain(Socket in_socket)
+        {
+            var lengths = new List<int>();
+            var buffer = new byte[2048];
+            while (in_socket.Available > 0)
+            {
+                EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                lengths.Add(in_socket.ReceiveFrom(buffer, ref from));
+            }
+            return lengths;
+        }
+
+        [Test]
+        public void APeerThatLeft_IsNotRetriedByResume()
+        {
+            List<Node> nodes = Lobby(2);
+            StartAll(nodes);
+            Pump();
+            nodes[1].Mesh.SendDisconnect();
+            nodes[1].Mesh.Close(m_now);
+            Pump();
+            Assert.That(nodes[0].Mesh.Resume(m_now), Is.False, "B left; it is not a drop");
+        }
+
+        [Test]
+        public void PeerStatuses_ShowWaitingConnectedQuietLeftAndLost()
+        {
+            List<Node> nodes = Lobby(3);
+            nodes[0].Mesh.Start(m_now);
+            Assert.That(nodes[0].Mesh.PeerStatuses(m_now).Select(p => p.State), Is.All.EqualTo(DirectPeerStatus.WAITING));
+
+            nodes[1].Mesh.Start(m_now);
+            nodes[2].Mesh.Start(m_now);
+            Pump();
+            Assert.That(nodes[0].Mesh.PeerStatuses(m_now).Select(p => p.State), Is.All.EqualTo(DirectPeerStatus.CONNECTED));
+
+            // C goes quiet, then times out; B leaves
+            nodes[2].Paused = true;
+            Pump(3, 1000);
+            var statuses = nodes[0].Mesh.PeerStatuses(m_now);
+            Assert.That(statuses.Single(p => p.NetId == 2).State, Is.EqualTo(DirectPeerStatus.QUIET));
+            Assert.That(statuses.Single(p => p.NetId == 2).SilentMs, Is.GreaterThan(DirectPeerStatus.QUIET_AFTER_MS));
+
+            nodes[1].Mesh.SendDisconnect();
+            nodes[1].Mesh.Close(m_now);
+            nodes[1].Paused = true;
+            Pump(DirectMeshTransport.PEER_TIMEOUT_MS / 1000 + 1, 1000);
+            statuses = nodes[0].Mesh.PeerStatuses(m_now);
+            Assert.That(statuses.Single(p => p.NetId == 1).State, Is.EqualTo(DirectPeerStatus.LEFT));
+            Assert.That(statuses.Single(p => p.NetId == 2).State, Is.EqualTo(DirectPeerStatus.LOST));
+        }
+
+        [Test]
+        public void TheOwnerEndingTheMatch_ReachesAPeerNotHeardFromYet()
+        {
+            List<Node> nodes = Lobby(3);
+            nodes[0].Mesh.Start(m_now);
+            nodes[1].Mesh.Start(m_now);
+            // C takes over late: A hasn't heard from it at END_MATCH
+            nodes[2].Paused = true;
+            Pump();
+
+            Assert.That(nodes[0].Mesh.EndMatch(new Dictionary<string, object> { { "winner", "a" } }, m_now), Is.Null);
+            Assert.That(nodes[0].Mesh.Close(m_now), Is.True, "lingers until C acknowledges");
+
+            nodes[2].Paused = false;
+            nodes[2].Mesh.Start(m_now);
+            for (int i = 0; i < 40 && !nodes[0].Mesh.IsClosed; ++i)
+            {
+                Thread.Sleep(2);
+                m_now += 50;
+                nodes[0].Mesh.UpdateClosing(m_now);
+                nodes[1].Mesh.Update(m_now);
+                nodes[2].Mesh.Update(m_now);
+            }
+            Assert.That(nodes[0].Mesh.IsClosed, Is.True, "closed once C acknowledged");
+            var endMatch = nodes[2].Listener.Ops("END_MATCH").Single();
+            Assert.That(((Dictionary<string, object>)endMatch["data"])["winner"], Is.EqualTo("a"));
+        }
+
+        [Test]
         public void EndMatch_GivesUpAfter5Seconds_WhenAPeerNeverAcknowledges()
         {
             List<Node> nodes = Lobby(2);
@@ -1124,5 +1300,220 @@ namespace BrainCloudTests
             Assert.That(nodes[0].Mesh.EndMatch(payload, m_now), Does.Contain("too big"));
             Assert.That(nodes[0].Listener.Ops("END_MATCH"), Is.Empty);
         }
+
+        #region four players in and out of a long match
+
+        private int m_seq;
+
+        /// Leave as RelayComms does mid-match, keeping the resume ticket.
+        private DirectConnection Leave(Node in_node)
+        {
+            in_node.Mesh.SendDisconnect();
+            bool lingering = in_node.Mesh.Close(m_now, true);
+            for (int i = 0; lingering && i < 200; ++i)
+            {
+                Thread.Sleep(1);
+                m_now += 50;
+                foreach (Node other in m_nodes)
+                {
+                    if (other != in_node && !other.Paused) other.Mesh.Update(m_now);
+                }
+                lingering = in_node.Mesh.UpdateClosing(m_now);
+            }
+            in_node.Paused = true;
+            Assert.That(in_node.Mesh.IsClosed, Is.True, "net id " + in_node.NetId + " finished leaving");
+            return in_node.Mesh.ResumeTicket;
+        }
+
+        /// Return as RelayComms does: a new mesh from the ticket.
+        private void Return(Node in_node, DirectConnection in_ticket)
+        {
+            Assert.That(in_ticket, Is.Not.Null, "net id " + in_node.NetId + " kept nothing to come back with");
+            Node self = in_node;
+            in_node.Mesh = new DirectMeshTransport(in_ticket, CX[in_node.NetId], in_node.Listener, null, call => self.Sent.Add(call));
+            in_node.Paused = false;
+            in_node.Mesh.Start(m_now);
+        }
+
+        private static ulong AllBut(int in_netId, int in_count)
+        {
+            ulong mask = 0;
+            for (int i = 0; i < in_count; ++i) if (i != in_netId) mask |= Bit(i);
+            return mask;
+        }
+
+        /// Each active player sends a reliable ordered move to all others every 100ms.
+        private void Play(int in_seconds)
+        {
+            for (int step = 0; step < in_seconds * 10; ++step)
+            {
+                ++m_seq;
+                foreach (Node node in m_nodes)
+                {
+                    if (node.Paused || node.Mesh.IsClosed) continue;
+                    node.Mesh.SendRelay(Text(node.NetId + ":" + m_seq), AllBut(node.NetId, m_nodes.Count), true, true, 0, m_now);
+                }
+                Pump(1, 100);
+            }
+        }
+
+        private List<Node> Active { get { return m_nodes.Where(n => !n.Paused).ToList(); } }
+
+        /// All active players connected, same owner, moves in order with no repeats.
+        private void AssertConsistent(string in_when)
+        {
+            List<Node> active = Active;
+            foreach (Node node in active)
+            {
+                var connected = node.Mesh.PeerStatuses(m_now).Where(p => p.State == DirectPeerStatus.CONNECTED).Select(p => p.NetId);
+                var expected = active.Where(o => o != node).Select(o => o.NetId);
+                Assert.That(connected, Is.EquivalentTo(expected), in_when + ": net id " + node.NetId + " sees the others connected");
+                Assert.That(node.Mesh.OwnerCxId, Is.EqualTo(active[0].Mesh.OwnerCxId), in_when + ": net id " + node.NetId + " agrees on the owner");
+
+                foreach (Node sender in m_nodes)
+                {
+                    if (sender == node) continue;
+                    var seqs = node.Listener.Texts(sender.NetId).Select(t => int.Parse(t.Split(':')[1])).ToList();
+                    for (int i = 1; i < seqs.Count; ++i)
+                    {
+                        Assert.That(seqs[i], Is.GreaterThan(seqs[i - 1]), in_when + ": net id " + node.NetId + " got net id " + sender.NetId + "'s moves in order, once");
+                    }
+                }
+            }
+            string owner = active[0].Mesh.OwnerCxId;
+            Assert.That(active.Any(n => CX[n.NetId] == owner), Is.True, in_when + ": the owner is still playing");
+        }
+
+        /// New moves get from in_from to in_to.
+        private void AssertFlowing(Node in_from, Node in_to, string in_when)
+        {
+            int before = in_to.Listener.Texts(in_from.NetId).Count();
+            Play(2);
+            Assert.That(in_to.Listener.Texts(in_from.NetId).Count(), Is.GreaterThan(before), in_when + ": moves flow from net id " + in_from.NetId + " to " + in_to.NetId);
+        }
+
+        [Test]
+        public void FourPlayers_EachLeavesAndReturns_OverALongMatch_OwnerIncluded()
+        {
+            List<Node> nodes = Lobby(4);
+            StartAll(nodes);
+            Play(20);
+            AssertConsistent("start");
+
+            foreach (int leaver in new[] { 2, 3, 1, 0 })
+            {
+                Node node = nodes[leaver];
+                DirectConnection ticket = Leave(node);
+                Play(15);
+                foreach (Node other in Active)
+                {
+                    Assert.That(other.Mesh.PeerStatuses(m_now).Single(p => p.NetId == leaver).State, Is.EqualTo(DirectPeerStatus.LEFT), "net id " + other.NetId + " sees " + leaver + " left");
+                }
+                AssertConsistent("after net id " + leaver + " left");
+
+                Return(node, ticket);
+                Play(15);
+                AssertConsistent("after net id " + leaver + " returned");
+                foreach (Node other in Active.Where(o => o != node))
+                {
+                    AssertFlowing(node, other, "after " + leaver + " returned");
+                    AssertFlowing(other, node, "after " + leaver + " returned");
+                }
+            }
+
+            // The match still ends once for everyone
+            string owner = nodes[0].Mesh.OwnerCxId;
+            Node ownerNode = nodes.Single(n => CX[n.NetId] == owner);
+            Assert.That(ownerNode.Mesh.EndMatch(new Dictionary<string, object> { { "round", 1 } }, m_now), Is.Null);
+            Pump(20, 50);
+            foreach (Node node in nodes)
+            {
+                Assert.That(node.Listener.Ops("END_MATCH").Count(), Is.EqualTo(1), "net id " + node.NetId + " gets END_MATCH once");
+            }
+        }
+
+        [Test]
+        public void FourPlayers_TwoLeaveTogether_AndBothReturn()
+        {
+            List<Node> nodes = Lobby(4);
+            StartAll(nodes);
+            Play(10);
+
+            DirectConnection ticketB = Leave(nodes[1]);
+            DirectConnection ticketD = Leave(nodes[3]);
+            Play(15);
+            AssertConsistent("B and D left");
+
+            Return(nodes[1], ticketB);
+            Return(nodes[3], ticketD);
+            Play(15);
+            AssertConsistent("B and D returned");
+            AssertFlowing(nodes[1], nodes[3], "returners to each other");
+            AssertFlowing(nodes[3], nodes[1], "returners to each other");
+        }
+
+        [Test]
+        public void FourPlayers_TheSamePlayerLeavesAndReturnsThreeTimes()
+        {
+            List<Node> nodes = Lobby(4);
+            StartAll(nodes);
+            Play(10);
+            for (int round = 1; round <= 3; ++round)
+            {
+                DirectConnection ticket = Leave(nodes[2]);
+                Play(8);
+                Return(nodes[2], ticket);
+                Play(8);
+                AssertConsistent("return " + round);
+            }
+            Assert.That(nodes[0].Listener.Ops("DISCONNECT").Count(m => (string)m["cxId"] == CX[2]), Is.EqualTo(3));
+            Assert.That(nodes[0].Listener.Ops("CONNECT").Count(m => (string)m["cxId"] == CX[2]), Is.EqualTo(4), "first connect plus three returns");
+        }
+
+        [Test]
+        public void FourPlayers_AQuietPlayer_ResumesInPlace()
+        {
+            List<Node> nodes = Lobby(4);
+            StartAll(nodes);
+            Play(10);
+
+            // C's network drops past the timeout, both ways
+            foreach (Node node in nodes) node.Mesh.DropForTests = (to, packet) => node.NetId == 2 || to == 2;
+            Play(12);
+            foreach (Node node in nodes) node.Mesh.DropForTests = null;
+            Assert.That(nodes[0].Mesh.PeerStatuses(m_now).Single(p => p.NetId == 2).State, Is.EqualTo(DirectPeerStatus.LOST));
+            Assert.That(nodes[2].Mesh.PeerStatuses(m_now).Select(p => p.State), Is.All.EqualTo(DirectPeerStatus.LOST), "C lost everyone too");
+            // C presses Reconnect
+            Assert.That(nodes[2].Mesh.Resume(m_now), Is.True);
+            Play(15);
+            AssertConsistent("C resumed");
+            AssertFlowing(nodes[2], nodes[0], "C resumed");
+            AssertFlowing(nodes[0], nodes[2], "C resumed");
+        }
+
+        [Test]
+        public void FourPlayers_ReturningAfterTheMatchEnded_IsNotTakenBack()
+        {
+            List<Node> nodes = Lobby(4);
+            StartAll(nodes);
+            Play(10);
+
+            DirectConnection ticket = Leave(nodes[0]);   // the owner leaves
+            Play(10);
+            AssertConsistent("A left");
+            string owner = nodes[1].Mesh.OwnerCxId;
+            Assert.That(owner, Is.EqualTo(CX[1]), "B, the lowest left, owns the match");
+            Assert.That(nodes[1].Mesh.EndMatch(null, m_now), Is.Null);
+            Pump(20, 50);
+            foreach (Node node in nodes.Skip(1)) Assert.That(node.Listener.Ops("END_MATCH").Count(), Is.EqualTo(1));
+
+            int connectsBefore = nodes[0].Listener.Ops("CONNECT").Count();
+            Return(nodes[0], ticket);
+            Play(12);
+            Assert.That(nodes[0].Listener.Ops("CONNECT").Count(), Is.EqualTo(connectsBefore + 1), "only its own CONNECT: nobody takes it back");
+            Assert.That(nodes[0].Mesh.PeerStatuses(m_now).Select(p => p.State), Is.All.EqualTo(DirectPeerStatus.WAITING));
+        }
+
+        #endregion
     }
 }

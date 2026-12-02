@@ -290,7 +290,14 @@ namespace BrainCloud
 
             string address = valueOf(connectData, "address") as string;
             var ports = valueOf(connectData, "ports") as Dictionary<string, object>;
-            if (string.IsNullOrEmpty(address) || ports == null) return ROOM_READY_NO_ADDRESS;
+            if (string.IsNullOrEmpty(address) || ports == null)
+            {
+                // WSS only needs secureUrl; the server may omit address/ports
+                bool wssOnly = in_useSsl && in_preferredType == RelayConnectionType.WEBSOCKET
+                    && !string.IsNullOrEmpty(valueOf(connectData, "secureUrl") as string);
+                if (!wssOnly) return ROOM_READY_NO_ADDRESS;
+                ports = new Dictionary<string, object>();
+            }
 
             int port;
             if (tryPort(ports, "gamelift", out port) || tryPort(ports, "i3d", out port))

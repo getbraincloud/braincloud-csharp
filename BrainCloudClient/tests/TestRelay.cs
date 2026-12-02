@@ -103,10 +103,12 @@ namespace BrainCloudTests
                     roomReadyData = data;
                     roomReadyJson = json;
                     var connectData = data["connectData"] as Dictionary<string, object>;
-                    var ports = connectData["ports"] as Dictionary<string, object>;
+                    // A WSS-only server may omit address/ports
+                    object value;
+                    var ports = connectData.TryGetValue("ports", out value) ? value as Dictionary<string, object> : null;
 
                     connectOptions.ssl = false;
-                    connectOptions.host = connectData["address"] as string;
+                    connectOptions.host = connectData.TryGetValue("address", out value) ? value as string : null;
 
                     if (secure)
                     {

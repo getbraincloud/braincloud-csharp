@@ -228,12 +228,14 @@ namespace BrainCloudTests
             public readonly List<string> DataB = new List<string>();
             public readonly List<ServerCall> CallsA = new List<ServerCall>(), CallsB = new List<ServerCall>();
             private readonly int m_keepAliveRateSecs;
+            private readonly bool m_directStatusOnA;
             public int Takes;
             private readonly System.Net.Sockets.Socket m_a, m_b;
 
-            public MeshPair(int in_keepAliveRateSecs = 0)
+            public MeshPair(int in_keepAliveRateSecs = 0, bool in_directStatusOnA = false)
             {
                 m_keepAliveRateSecs = in_keepAliveRateSecs;
+                m_directStatusOnA = in_directStatusOnA;
                 m_a = Bound();
                 m_b = Bound();
                 byte[] key = new byte[16];
@@ -256,7 +258,11 @@ namespace BrainCloudTests
 
             private RelayComms Comms(string in_cx, int in_netId, int in_peerNetId, string in_peerCx, System.Net.Sockets.Socket in_socket, System.Net.Sockets.Socket in_peerSocket, byte[] in_key)
             {
-                var comms = new RelayComms(new BrainCloudClient()) { AssumeAuthenticatedForTests = true, CxIdForTests = in_cx };
+                var client = new BrainCloudClient();
+                // Both take part in direct connect; no RTT, so no network test
+                client.DirectConnectProbe.Enabled = true;
+                var comms = new RelayComms(client) { AssumeAuthenticatedForTests = true, CxIdForTests = in_cx };
+                comms.DirectStatusEnabled = m_directStatusOnA && in_netId == 0;
                 var peer = new DirectPeer(in_peerCx, in_peerNetId).Clear();
                 peer.Address = (System.Net.IPEndPoint)in_peerSocket.LocalEndPoint;
                 var session = new DirectSession(DirectPacket.SupportedCiphers[0], in_netId, new Dictionary<int, byte[]> { { in_peerNetId, in_key } });
@@ -322,6 +328,176 @@ namespace BrainCloudTests
                 Assert.That(pair.SystemB, Is.EqualTo(new[] { "CONNECT", "CONNECT", "END_MATCH" }), "no DISCONNECT or MIGRATE_OWNER");
                 Assert.That(pair.A.IsConnected() || pair.B.IsConnected(), Is.False);
                 Assert.That(pair.A.ConnectionType, Is.EqualTo(RelayConnectionType.INVALID));
+            }
+        }
+
+        [Test]
+        public void Direct_APlayerThatLeaves_ComesBack_ByConnectingToTheLobbyAgain()
+        {
+            using (var pair = new MeshPair())
+            {
+                pair.Connect(pair.A);
+                pair.Connect(pair.B);
+                pair.Pump(20);
+                Assert.That(pair.A.IsConnected() && pair.B.IsConnected(), Is.True);
+
+                // B exits: A sees it leave, B keeps its socket and keys
+                pair.B.Disconnect();
+                pair.Pump(20);
+                Assert.That(pair.SystemA.Last(), Is.EqualTo("DISCONNECT"));
+                Assert.That(pair.B.IsConnected(), Is.False);
+                Assert.That(pair.B.ResumableDirectLobbyId, Is.EqualTo("1:lobby:1"));
+
+                // Connecting again resumes in a new epoch, no new attempt
+                int takes = pair.Takes;
+                pair.Connect(pair.B);
+                pair.Pump(30);
+                Assert.That(pair.Takes, Is.EqualTo(takes + 1), "asked brainCloud's attempt first, which had nothing");
+                Assert.That(pair.B.IsConnected(), Is.True);
+                Assert.That(pair.B.ResumableDirectLobbyId, Is.Null);
+                Assert.That(pair.SystemA.Last(), Is.EqualTo("CONNECT"), "A takes B back");
+
+                pair.A.Send(System.Text.Encoding.UTF8.GetBytes("welcome back"), 1UL << 1, true, true, 0);
+                pair.Pump(10);
+                Assert.That(pair.DataB.Last(), Is.EqualTo("0:welcome back"));
+            }
+        }
+
+        [Test]
+        public void Direct_AfterTheMatchEnds_NothingIsKeptToResume()
+        {
+            using (var pair = new MeshPair())
+            {
+                pair.Connect(pair.A);
+                pair.Connect(pair.B);
+                pair.Pump(20);
+                pair.A.EndMatch(new Dictionary<string, object>());
+                pair.Pump(80);
+                Assert.That(pair.A.ResumableDirectLobbyId, Is.Null);
+                Assert.That(pair.B.ResumableDirectLobbyId, Is.Null);
+            }
+        }
+
+        [Test]
+        public void Direct_ResumeDirect_OnlyInARunningDirectMatchWithAPeerToRetry()
+        {
+            using (var pair = new MeshPair())
+            {
+                Assert.That(pair.A.ResumeDirect(), Is.False, "no match");
+                pair.Connect(pair.A);
+                pair.Connect(pair.B);
+                pair.Pump(20);
+                Assert.That(pair.A.ResumeDirect(), Is.False, "nobody lost");
+            }
+        }
+
+        [Test]
+        public void Direct_StatusSystemMessage_OnRegister_ThenOnChangesOnly_AndOnlyWhenOptedIn()
+        {
+            using (var pair = new MeshPair(0, true))
+            {
+                var statuses = new List<Dictionary<string, object>>();
+                pair.A.RegisterSystemCallback(json =>
+                {
+                    var message = (Dictionary<string, object>)JsonReader.Deserialize(json);
+                    if ((string)message["op"] == "DIRECT_STATUS") statuses.Add(message);
+                });
+                pair.A.Update();
+                Assert.That(statuses.Count, Is.EqualTo(1), "the current status, on registering");
+                Assert.That(statuses[0]["stage"], Is.EqualTo(DirectConnectStatus.STAGE_NONE));
+
+                pair.Connect(pair.A);
+                pair.Connect(pair.B);
+                pair.Pump(40);
+                var connected = statuses.Last();
+                Assert.That(connected["stage"], Is.EqualTo(DirectConnectStatus.STAGE_CONNECTED));
+                var peer = (Dictionary<string, object>)((object[])connected["peers"]).Single();
+                Assert.That(peer["state"], Is.EqualTo(DirectPeerStatus.CONNECTED));
+                Assert.That(peer["profileId"], Is.EqualTo("b"));
+                Assert.That(statuses.Count, Is.LessThan(10), "changes only, not every frame");
+
+                pair.B.Disconnect();
+                pair.Pump(20);
+                peer = (Dictionary<string, object>)((object[])statuses.Last()["peers"]).Single();
+                Assert.That(peer["state"], Is.EqualTo(DirectPeerStatus.LEFT));
+
+                // B takes part in direct connect but didn't opt in to DIRECT_STATUS
+                Assert.That(pair.SystemB, Has.None.EqualTo("DIRECT_STATUS"));
+
+                // Opting out stops it
+                int count = statuses.Count;
+                pair.A.DirectStatusEnabled = false;
+                pair.Connect(pair.B);
+                pair.Pump(30);
+                Assert.That(statuses.Count, Is.EqualTo(count));
+            }
+        }
+
+        [Test]
+        public void Direct_ALeftMatch_IsResumableOnlyWithinTheWindow()
+        {
+            using (var pair = new MeshPair())
+            {
+                pair.B.ResumeWindowMsForTests = 100;
+                pair.Connect(pair.A);
+                pair.Connect(pair.B);
+                pair.Pump(20);
+                pair.B.Disconnect();
+                pair.Pump(5);
+                Assert.That(pair.B.ResumableDirectLobbyId, Is.EqualTo("1:lobby:1"));
+
+                Thread.Sleep(150);
+                pair.Pump(1);
+                Assert.That(pair.B.ResumableDirectLobbyId, Is.Null, "window passed: socket and keys dropped");
+
+                pair.Connect(pair.B);
+                pair.Pump(10);
+                Assert.That(pair.B.IsConnected(), Is.False);
+                Assert.That(pair.SystemA.Last(), Is.EqualTo("DISCONNECT"), "A never takes B back");
+            }
+        }
+
+        [Test]
+        public void Direct_ALeftMatch_KeepsItsPathOpenWhileResumable()
+        {
+            using (var pair = new MeshPair())
+            {
+                pair.B.KeepMappingMsForTests = 20;
+                pair.Connect(pair.A);
+                pair.Connect(pair.B);
+                pair.Pump(20);
+                pair.B.Disconnect();
+                pair.Pump(30);
+                Assert.That(pair.B.KeepMappingsSentForTests, Is.GreaterThan(2));
+                Assert.That(pair.SystemA.Last(), Is.EqualTo("DISCONNECT"), "A drops them unread");
+
+                // Still resumes after
+                pair.Connect(pair.B);
+                pair.Pump(30);
+                Assert.That(pair.B.IsConnected(), Is.True);
+                Assert.That(pair.SystemA.Last(), Is.EqualTo("CONNECT"));
+            }
+        }
+
+        [Test]
+        public void Direct_TheLastToLeave_StopsTheRoom_AndKeepsNothingToResume()
+        {
+            using (var pair = new MeshPair(30))
+            {
+                pair.Connect(pair.A);
+                pair.Connect(pair.B);
+                pair.Pump(20);
+                pair.B.Disconnect();
+                pair.Pump(1);
+                // B listens LEAVE_LINGER_MS for others leaving with it
+                Thread.Sleep(DirectMeshTransport.LEAVE_LINGER_MS + 100);
+                pair.Pump(5);
+                Assert.That(pair.B.ResumableDirectLobbyId, Is.EqualTo("1:lobby:1"), "A still playing");
+
+                pair.A.Disconnect();
+                pair.Pump(80);
+                Assert.That(pair.CallsA.Count(c => c.GetOperation() == ServiceOperation.RoomStopped.Value), Is.EqualTo(1));
+                Assert.That(pair.A.ResumableDirectLobbyId, Is.Null, "brainCloud has ended the match");
             }
         }
 

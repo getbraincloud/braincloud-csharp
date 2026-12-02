@@ -85,6 +85,20 @@ namespace BrainCloudTests
         }
 
         [Test]
+        public void RelayServer_SecureWebSocket_NeedsNoAddressOrPorts()
+        {
+            const string wssOnly = @"{""operation"":""ROOM_READY"",""data"":{
+                ""lobbyId"":""l6"",""passcode"":""pc6"",
+                ""connectData"":{""secureUrl"":""wss://node-1.hosted.example.com/9001""}}}";
+            RelayConnectionType type;
+            RelayConnectOptions options;
+            Assert.That(Resolve(wssOnly, RelayConnectionType.WEBSOCKET, true, out type, out options), Is.Null);
+            Assert.That(options.host, Is.EqualTo("wss://node-1.hosted.example.com/9001"));
+            Assert.That(options.ssl, Is.True);
+            Assert.That(Resolve(wssOnly, RelayConnectionType.UDP, false, out type, out options), Does.Contain("no address or ports"));
+        }
+
+        [Test]
         public void SslIsIgnoredForUdpAndTcp()
         {
             RelayConnectionType type;
