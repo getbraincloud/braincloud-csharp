@@ -105,6 +105,8 @@ namespace BrainCloud.Internal
             // Seals and sends the channel's resends to this peer
             public Func<byte[], bool> Resend;
             public readonly List<ushort> ControlsSeen = new List<ushort>();
+            // Came back from a resume (its or this player's): the owner is announced, not re-elected
+            public bool Resumed;
         }
 
         private sealed class Control
@@ -197,7 +199,8 @@ namespace BrainCloud.Internal
                     AddressFromDatagram = source.AddressFromDatagram,
                     AddressEpochCount = source.AddressEpochCount,
                     AddressSequence = source.AddressSequence,
-                    Channel = new RelayReliableChannel(() => loggingEnabled, log) { PeerToPeer = true }
+                    Channel = new RelayReliableChannel(() => loggingEnabled, log) { PeerToPeer = true },
+                    Resumed = in_connection.Resumed
                 };
                 peer.Resend = packet => sendTo(peer, packet);
                 m_peers.Add(peer);
@@ -698,7 +701,9 @@ namespace BrainCloud.Internal
                     copy.AddressSequence = peer.AddressSequence;
                     peers.Add(copy);
                 }
-                ResumeTicket = new DirectConnection(m_lobbyId, m_socket, m_session, m_ownerCxId, peers, m_keepAliveMs / 1000) { Resumed = true };
+                // An owner that leaves hands over to whoever the others elect, so it returns as a player
+                string owner = isOwner ? (successorCxId() ?? m_ownerCxId) : m_ownerCxId;
+                ResumeTicket = new DirectConnection(m_lobbyId, m_socket, m_session, owner, peers, m_keepAliveMs / 1000) { Resumed = true };
                 log("kept for resuming the match");
                 return;
             }
@@ -934,6 +939,7 @@ namespace BrainCloud.Internal
             in_peer.RoundTripMs = -1;
             in_peer.ControlsSeen.Clear();
             in_peer.Channel.Reset();
+            in_peer.Resumed = true;
         }
 
         private void connect(MeshPeer in_peer, long in_nowMs)
@@ -952,7 +958,15 @@ namespace BrainCloud.Internal
 
             // The elected owner is the lowest connected net id. A slow peer with a lower one is elected
             // by players it reaches first; re-electing here keeps every player on the same owner.
-            if (m_ownerElected && !string.Equals(electedCxId(), m_ownerCxId, StringComparison.Ordinal)) electOwner(in_nowMs);
+            // A returning player doesn't take ownership back: the owner announces itself instead.
+            if (in_peer.Resumed)
+            {
+                if (isOwner) sendControl(OWNER, new byte[] { (byte)m_myNetId }, in_nowMs);
+            }
+            else if (m_ownerElected && !string.Equals(electedCxId(), m_ownerCxId, StringComparison.Ordinal))
+            {
+                electOwner(in_nowMs);
+            }
         }
 
         private void onRelay(MeshPeer in_peer, byte[] in_packet, long in_nowMs)
@@ -1042,12 +1056,29 @@ namespace BrainCloud.Internal
             // the owner is lost; otherwise any member could seize ownership and end the match.
             if (in_packet[3] != in_peer.NetId) return;
             MeshPeer owner = peerFor(m_ownerCxId);
+            if (in_peer.Resumed && resumedOwnerClaim(owner, in_peer))
+            {
+                // Once per resume: ownership may have moved while apart
+                in_peer.Resumed = false;
+                setOwner(in_peer.CxId);
+                return;
+            }
             if (owner == null || !owner.Lost || !string.Equals(electedCxId(), in_peer.CxId, StringComparison.Ordinal))
             {
                 log("ignored OWNER from net id " + in_peer.NetId);
                 return;
             }
             setOwner(in_peer.CxId);
+        }
+
+        // After a resume, a peer's claim wins if this player's owner isn't reachable, or both sides
+        // kept an owner while apart and the claimant has the lower net id
+        private bool resumedOwnerClaim(MeshPeer in_owner, MeshPeer in_claimant)
+        {
+            if (in_owner == in_claimant) return true;
+            if (isOwner) return in_claimant.NetId < m_myNetId;
+            if (in_owner == null || in_owner.Lost || !in_owner.Connected) return true;
+            return in_claimant.NetId < in_owner.NetId;
         }
 
         private void onControlAck(MeshPeer in_peer, byte[] in_packet)

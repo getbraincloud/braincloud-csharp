@@ -1433,6 +1433,75 @@ namespace BrainCloudTests
         }
 
         [Test]
+        public void TheOwnerLeavesAndReturns_AsAPlayer_TheNewOwnerKeepsIt()
+        {
+            List<Node> nodes = Lobby(3);
+            StartAll(nodes);
+            Play(10);
+            AssertConsistent("start");
+            Assert.That(nodes[0].Mesh.OwnerCxId, Is.EqualTo(CX[0]));
+
+            DirectConnection ticket = Leave(nodes[0]);
+            Play(15);
+            AssertConsistent("after the owner left");
+            Assert.That(nodes[1].Mesh.OwnerCxId, Is.EqualTo(CX[1]));
+
+            Return(nodes[0], ticket);
+            Play(15);
+            AssertConsistent("after the old owner returned");
+            foreach (Node node in nodes)
+            {
+                Assert.That(node.Mesh.OwnerCxId, Is.EqualTo(CX[1]), "net id " + node.NetId + " keeps the new owner");
+            }
+        }
+
+        [Test]
+        public void APlayerLeavesAndReturns_TheOwnerIsUnchanged()
+        {
+            List<Node> nodes = Lobby(3);
+            StartAll(nodes);
+            Play(10);
+
+            DirectConnection ticket = Leave(nodes[2]);
+            Play(15);
+            Return(nodes[2], ticket);
+            Play(15);
+            AssertConsistent("after net id 2 returned");
+            foreach (Node node in nodes)
+            {
+                Assert.That(node.Mesh.OwnerCxId, Is.EqualTo(CX[0]), "net id " + node.NetId);
+                Assert.That(node.Listener.Ops("MIGRATE_OWNER"), Is.Empty, "net id " + node.NetId + " saw no migration");
+            }
+        }
+
+        [Test]
+        public void OwnershipMovesTwiceWhileAway_TheReturningPlayerAdoptsTheCurrentOwner()
+        {
+            List<Node> nodes = Lobby(4);
+            StartAll(nodes);
+            Play(10);
+
+            DirectConnection ticketA = Leave(nodes[0]);
+            Play(15);
+            DirectConnection ticketB = Leave(nodes[1]);
+            Play(15);
+            AssertConsistent("after A and B left");
+            Assert.That(nodes[2].Mesh.OwnerCxId, Is.EqualTo(CX[2]));
+
+            // A's ticket names B, who has also gone
+            Return(nodes[0], ticketA);
+            Play(15);
+            AssertConsistent("after A returned");
+            Return(nodes[1], ticketB);
+            Play(15);
+            AssertConsistent("after B returned");
+            foreach (Node node in nodes)
+            {
+                Assert.That(node.Mesh.OwnerCxId, Is.EqualTo(CX[2]), "net id " + node.NetId + " keeps C");
+            }
+        }
+
+        [Test]
         public void FourPlayers_TwoLeaveTogether_AndBothReturn()
         {
             List<Node> nodes = Lobby(4);
