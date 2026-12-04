@@ -283,7 +283,7 @@ namespace BrainCloud.UnityWebSocketsForWebGL.WebSocketSharp.Net
       SslPolicyErrors sslPolicyErrors
     )
     {
-      return true;
+      return sslPolicyErrors == SslPolicyErrors.None;
     }
 
     #endregion

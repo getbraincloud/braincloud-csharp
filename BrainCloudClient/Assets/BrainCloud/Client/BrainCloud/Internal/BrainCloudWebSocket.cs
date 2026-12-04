@@ -44,11 +44,11 @@ namespace BrainCloud.Internal
             webSocketInstances.Add(NativeWebSocket.Id, this);
 #else
             WebSocket = new BrainCloud.UnityWebSocketsForWebGL.WebSocketSharp.WebSocket(url);
-            WebSocket.ConnectAsync();
             WebSocket.OnOpen += WebSocket_OnOpen;
             WebSocket.OnMessage += WebSocket_OnMessage;
             WebSocket.OnError += WebSocket_OnError;
             WebSocket.OnClose += WebSocket_OnClose;
+            WebSocket.ConnectAsync();
 #endif
         }
 

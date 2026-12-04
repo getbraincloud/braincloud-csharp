@@ -20,10 +20,8 @@ namespace BrainCloud.Internal
     using System.IO;
     using System.IO.Compression;
     using System.Text;
-#if DOT_NET || GODOT || DISABLE_SSL_CHECK
-    using System.Net;
-#endif
 #if DOT_NET || GODOT
+    using System.Net;
     using System.Net.Http;
     using System.Threading.Tasks;
     using System.Threading;
@@ -402,12 +400,6 @@ namespace BrainCloud.Internal
 
         public BrainCloudComms(BrainCloudClient client)
         {
-#if DOT_NET || GODOT
-            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-#endif
-#if DISABLE_SSL_CHECK
-            ServicePointManager.ServerCertificateValidationCallback = AcceptAllCertifications;
-#endif
             _clientRef = client;
             ResetErrorCache();
         }
@@ -2216,18 +2208,6 @@ namespace BrainCloud.Internal
             ServerCall sc = new ServerCall(ServiceName.HeartBeat, ServiceOperation.Read, null, null);
             AddToQueue(sc);
         }
-
-#if DISABLE_SSL_CHECK
-        private bool AcceptAllCertifications(object sender,
-                                             System.Security.Cryptography.X509Certificates.X509Certificate certification,
-                                             System.Security.Cryptography.X509Certificates.X509Chain chain,
-                                             System.Net.Security.SslPolicyErrors sslPolicyErrors)
-        {
-            // TODO: we should only be accepting certificates from places we deem safe [smrj]
-            // right now accepting all! - not that secure!
-            return true;
-        }
-#endif
 
         /// <summary>
         /// Adds a server call to the internal queue.
