@@ -9,7 +9,7 @@ namespace BrainCloud
     {
         public static string GetVersion()
         {
-            return "6.1.1";
+            return "6.2.0";
         }
     }
 }
