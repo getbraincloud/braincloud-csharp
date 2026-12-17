@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The SDK and its tests on modern .NET (TLS 1.3). The vstudio solution is the .NET Framework 4.8 build. -->
+  <!-- Build one runtime at a time: dotnet test -f net11.0 (or net8.0), so an agent only needs the SDK it tests. -->
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net11.0</TargetFrameworks>
+    <AssemblyName>UnitTest</AssemblyName>
+    <RootNamespace>UnitTest</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <GenerateProgramFile>false</GenerateProgramFile>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefineConstants>$(DefineConstants);DOT_NET;BRAINCLOUD_DIRECT_CONNECT_ENCRYPTION</DefineConstants>
+    <BrainCloudNativeDll Condition="'$(BrainCloudNativeDll)' == ''">..\..\..\Assets\BrainCloud\Client\Lib\BrainCloudNative.dll</BrainCloudNativeDll>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <NoWarn>$(NoWarn);CS0618;CS0649;CS0414;CS0169;CS0219;CS0168;CS1998;CS4014;SYSLIB0014;SYSLIB0011;NUnit2005;NUnit2004;NUnit2003;NUnit2002;NUnit2006</NoWarn>
+  </PropertyGroup>
+
+  <!-- macOS only negotiates TLS 1.3 through Network.framework (.NET 10+); ignored on Windows, Linux and .NET 8. -->
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.Net.Security.UseNetworkFramework" Value="true" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\..\Assets\BrainCloud\Client\**\*.cs" LinkBase="BrainCloud" />
+    <Compile Include="..\..\..\Assets\BrainCloud\JsonFx\**\*.cs" Exclude="..\..\..\Assets\BrainCloud\JsonFx\About.cs" LinkBase="JsonFx" />
+    <Compile Include="..\..\..\Assets\BrainCloud\ModernHttpClient\**\*.cs" Exclude="..\..\..\Assets\BrainCloud\ModernHttpClient\ReasonPhrases.cs" LinkBase="ModernHttpClient" />
+    <Compile Include="Shims.cs" />
+    <Compile Include="..\..\..\tests\*.cs" Exclude="..\..\..\tests\AAAPortalPreflightChecks.cs" LinkBase="Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="BrainCloudNative">
+      <HintPath>$(BrainCloudNativeDll)</HintPath>
+    </Reference>
+    <None Include="..\..\..\tests\braincloud.cfg" Link="braincloud.cfg" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\..\tests\braincloud.cfg')" />
+    <None Include="..\..\..\tests\TestCompressionFile.txt" Link="TestCompressionFile.txt" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\..\tests\TestCompressionFile.txt')" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+    <PackageReference Include="NUnit" Version="4.1.0" />
+    <PackageReference Include="NUnit3TestAdapter" Version="4.6.0" />
+  </ItemGroup>
+</Project>

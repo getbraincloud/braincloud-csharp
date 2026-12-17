@@ -111,3 +111,9 @@ InitTestScene*.unity*
 /tests/BrainCloudTuning.cs
 /tests/NUnit/TestResult.xml
 /tests/NUnit/UnitTests.VisualState.xml
+
+# Modern .NET test project: keep its csproj (*.csproj is ignored above for Unity), drop its output
+!/solution/dotnet/**/*.csproj
+/solution/dotnet/**/bin/
+/solution/dotnet/**/obj/
+/solution/dotnet/**/TestResults/
