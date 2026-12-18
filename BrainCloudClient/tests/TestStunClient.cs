@@ -534,12 +534,16 @@ namespace BrainCloudTests
             private readonly Socket m_socket;
             private readonly Thread m_thread;
             private int m_requests;
+            private volatile bool m_stop;
 
             public FakeStun()
             {
                 m_socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
                 m_socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
                 EndPoint = (IPEndPoint)m_socket.LocalEndPoint;
+                // On macOS, closing a socket another thread is blocked reading never returns, so the
+                // thread wakes regularly and is stopped before the socket is closed
+                m_socket.ReceiveTimeout = 100;
                 m_thread = new Thread(run) { IsBackground = true };
                 m_thread.Start();
             }
@@ -561,13 +565,15 @@ namespace BrainCloudTests
 
             public void Dispose()
             {
+                m_stop = true;
+                m_thread.Join(2000);
                 m_socket.Close();
             }
 
             private void run()
             {
                 byte[] buffer = new byte[1500];
-                while (true)
+                while (!m_stop)
                 {
                     EndPoint from = new IPEndPoint(IPAddress.Any, 0);
                     int n;
