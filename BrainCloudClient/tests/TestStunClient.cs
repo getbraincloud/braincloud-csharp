@@ -664,6 +664,12 @@ namespace BrainCloudTests
         [Test]
         public void TestReportAfterRttConnectsAndWithdrawWhenTurnedOff()
         {
+            // Direct connect is only deployed on internal for now
+            if (!ServerUrl.Contains("//api.internal.braincloudservers.com"))
+            {
+                Assert.Ignore("Direct connect is only on internal for now");
+            }
+
             NatProbe probe = _bc.Client.DirectConnectProbe;
             _bc.RelayService.EnableDirectConnect(true);
             Assert.That(_bc.RelayService.IsDirectConnectEnabled(), Is.True);
